@@ -402,11 +402,11 @@ fn predicates_hold(
                 list_items_gt(c.node, n, || work.charge(1))?
             } else {
                 let mut walk = c.node.walk();
-                let count = c
-                    .node
-                    .named_children(&mut walk)
-                    .filter(|child| child.kind() != "comment")
-                    .count();
+                let mut count = 0;
+                for child in c.node.named_children(&mut walk) {
+                    work.charge(1)?;
+                    count += usize::from(child.kind() != "comment");
+                }
                 match operator {
                     "count-eq?" => count == n,
                     "count-gt?" => count > n,
