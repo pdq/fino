@@ -58,6 +58,45 @@ fn alternative(node: Node) -> bool {
     )
 }
 
+/// Whether a call has an `else` branch, in block or keyword form.
+fn has_else(call: Node, source: &[u8], work: &mut Work) -> Result<bool> {
+    let mut walk = call.walk();
+    for child in call.named_children(&mut walk) {
+        work.charge(1)?;
+        let mut inner = child.walk();
+        match child.kind() {
+            "do_block" => {
+                for block in child.named_children(&mut inner) {
+                    work.charge(1)?;
+                    if block.kind() == "else_block" {
+                        return Ok(true);
+                    }
+                }
+            }
+            "arguments" => {
+                let Some(last) = child.named_children(&mut inner).last() else {
+                    continue;
+                };
+                let keywords = match last.kind() {
+                    "keywords" => Some(last),
+                    "list" => last.named_child(0).filter(|node| node.kind() == "keywords"),
+                    _ => None,
+                };
+                let Some(keywords) = keywords else { continue };
+                let mut pairs = keywords.walk();
+                for pair in keywords.named_children(&mut pairs) {
+                    if pair.kind() == "pair" && key(pair, source, work)?.as_deref() == Some("else")
+                    {
+                        return Ok(true);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(false)
+}
+
 // A clause is an alternative, not a later sequential expression.
 fn later_expression(node: Node, work: &mut Work) -> Result<bool> {
     let mut sibling = node.next_named_sibling();
@@ -118,13 +157,17 @@ pub(crate) fn classify(node: Node, source: &[u8], work: &mut Work) -> Result<Usa
                         }
                     }
                 }
-                role = Some(match parent.kind() {
-                    "do_block" => "do",
-                    "else_block" => "else",
-                    "rescue_block" => "rescue",
-                    "catch_block" => "catch",
-                    _ => "after",
-                });
+                // An else/rescue/catch/after block is nested in its owner's do
+                // block. Keep that block's role instead of treating it as do.
+                if parent.kind() != "do_block" || !alternative(current) {
+                    role = Some(match parent.kind() {
+                        "do_block" => "do",
+                        "else_block" => "else",
+                        "rescue_block" => "rescue",
+                        "catch_block" => "catch",
+                        _ => "after",
+                    });
+                }
             }
             "stab_clause" => {
                 if parent.child_by_field_name("right") != Some(current) {
@@ -179,8 +222,14 @@ pub(crate) fn classify(node: Node, source: &[u8], work: &mut Work) -> Result<Usa
                     return Ok(Usage::Unknown);
                 }
                 if n.as_deref().is_some_and(definition) {
-                    if role != Some("do") {
-                        return Ok(Usage::Unknown);
+                    match role {
+                        // The body and implicit-try branches return the result.
+                        Some("do" | "else" | "rescue" | "catch") => {}
+                        // An implicit-try cleanup result is discarded.
+                        Some("after") => {
+                            usage.get_or_insert(Usage::Discarded);
+                        }
+                        _ => return Ok(Usage::Unknown),
                     }
                     eligible = true;
                     usage.get_or_insert(Usage::Consumed);
@@ -198,11 +247,18 @@ pub(crate) fn classify(node: Node, source: &[u8], work: &mut Work) -> Result<Usa
                     if !control(n) {
                         return Ok(Usage::Unknown);
                     }
-                    if block_role == "after" {
-                        if n != "try" {
-                            return Ok(Usage::Unknown);
+                    match (block_role, n) {
+                        ("after", "try") => {
+                            usage.get_or_insert(Usage::Discarded);
                         }
-                        usage.get_or_insert(Usage::Discarded);
+                        // A receive timeout branch returns its value.
+                        ("after", "receive") => {}
+                        ("after", _) => return Ok(Usage::Unknown),
+                        // `try ... else` matches on the body result.
+                        ("do", "try") if has_else(parent, source, work)? => {
+                            usage.get_or_insert(Usage::Consumed);
+                        }
+                        _ => {}
                     }
                 } else {
                     usage.get_or_insert(Usage::Consumed);
@@ -224,6 +280,8 @@ pub(crate) fn classify(node: Node, source: &[u8], work: &mut Work) -> Result<Usa
                 }
                 role = None;
             }
+            // `if(x, [do: value])` is the explicit form of `if(x, do: value)`.
+            "list" if role.is_some() && current.kind() == "keywords" => {}
             "list" | "tuple" | "map" | "interpolation" => {
                 usage.get_or_insert(Usage::Consumed);
                 role = None;
@@ -315,6 +373,27 @@ mod tests {
                 "def f(x) do\n receive do\n :ok -> :ok\n after\n 10 -> A.b(x)\n end\n :ok\nend",
                 Discarded,
             ),
+            ("def f(x), do: :ok, after: A.b(x)", Discarded),
+            ("def f(x), do: :ok, rescue: (_ -> A.b(x))", Consumed),
+            (
+                "def f(x) do\n receive(do: (:ok -> :ok), after: (10 -> A.b(x)))\n :done\nend",
+                Discarded,
+            ),
+            (
+                "def f(x) do\n try do\n A.b(x)\n else\n :ok -> :yes\n _ -> :no\n end\n :done\nend",
+                Consumed,
+            ),
+            (
+                "def f(x) do\n try do\n :ok\n else\n _ -> A.b(x)\n end\n :done\nend",
+                Discarded,
+            ),
+            (
+                "def f(x) do\n try(do: A.b(x), else: (_ -> :no))\n :done\nend",
+                Consumed,
+            ),
+            ("def f(x) do\n if(x, [do: A.b(x)])\n :done\nend", Discarded),
+            ("def f(x) do\n custom([do: A.b(x)])\n :done\nend", Unknown),
+            ("def f(x) do\n consume([A.b(x)])\n :done\nend", Consumed),
             ("def f(x) do\n quote do\n A.b(x); :ok\n end\nend", Unknown),
             ("quote do\n def f(x) do\n A.b(x); :ok\n end\nend", Unknown),
             ("def f(x) do\n custom do\n A.b(x); :ok\n end\nend", Unknown),
