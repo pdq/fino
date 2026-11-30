@@ -255,7 +255,8 @@ pub(crate) fn classify(node: Node, source: &[u8], work: &mut Work) -> Result<Usa
                         ("after", "receive") => {}
                         ("after", _) => return Ok(Usage::Unknown),
                         // `try ... else` matches on the body result.
-                        ("do", "try") if has_else(parent, source, work)? => {
+                        // Only an unresolved body tail needs the else check.
+                        ("do", "try") if usage.is_none() && has_else(parent, source, work)? => {
                             usage.get_or_insert(Usage::Consumed);
                         }
                         _ => {}

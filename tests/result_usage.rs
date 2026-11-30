@@ -225,6 +225,14 @@ fn sequences_in_unknown_macro_arguments_are_not_proven_executed() {
 }
 
 #[test]
+fn wide_try_bodies_check_else_only_for_the_unresolved_tail() {
+    let calls = " Sample.transform(xs)\n".repeat(1500);
+    let source =
+        format!("def run(xs) do\n try do\n{calls} :ok\n after\n :cleanup\n end\n :ok\nend");
+    check(&source, &(3..1503).collect::<Vec<_>>());
+}
+
+#[test]
 fn excluded_same_signature_rules_do_not_exhaust_the_active_scan() {
     let source = format!(
         "def run(xs) do\n{} :ok\nend",
