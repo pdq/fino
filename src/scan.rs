@@ -16,6 +16,26 @@ use tree_sitter::{ParseOptions, ParseState, Parser, QueryCursor, StreamingIterat
 const MAX_FINDINGS: usize = 100_000;
 // Bound pattern buffers before filtering, suppression and final finding limits.
 const MAX_INTERMEDIATE_PATTERN_HITS: usize = 100_000;
+// Bounds Fino-evaluated predicates in ordinary queries, per file.
+const MAX_QUERY_PREDICATE_WORK: usize = 20_000_000;
+
+struct PredicateBudget(usize);
+
+impl Default for PredicateBudget {
+    fn default() -> Self {
+        Self(MAX_QUERY_PREDICATE_WORK)
+    }
+}
+
+impl PredicateBudget {
+    fn charge(&mut self, amount: usize) -> Result<()> {
+        self.0 = self
+            .0
+            .checked_sub(amount)
+            .ok_or("query predicate work limit exceeded")?;
+        Ok(())
+    }
+}
 const PARSE_BUDGET: Duration = Duration::from_secs(10);
 const DEFAULT_LINK_LIMIT: u32 = 8;
 const RETRY_LINK_LIMIT: u32 = 64;
@@ -354,12 +374,12 @@ fn predicates_hold(
     found: &tree_sitter::QueryMatch,
     text: &[u8],
     siblings: &mut SiblingPositions,
-    work: &mut crate::pattern::Work,
+    work: &mut PredicateBudget,
 ) -> Result<bool> {
     use tree_sitter::QueryPredicateArg::{Capture, String as Text};
     for predicate in query.general_predicates(found.pattern_index) {
         if crate::literal::PREDICATES.contains(&predicate.operator.as_ref()) {
-            if !crate::literal::predicate(predicate, found, text, |_| Ok(()))? {
+            if !crate::literal::predicate(predicate, found, text, |amount| work.charge(amount))? {
                 return Ok(false);
             }
             continue;
@@ -370,17 +390,16 @@ fn predicates_hold(
             return Ok(false);
         };
         let n: usize = n.parse().unwrap_or(usize::MAX);
+        let mut present = false;
         for c in found.captures.iter().filter(|c| c.index == *capture) {
+            present = true;
             let operator = predicate.operator.as_ref();
             let passes = if let Some(preceding) = sibling_direction(operator) {
-                siblings.count(c.node, preceding, || {
-                    work.charge(1)
-                        .map_err(|_| "sibling predicate work limit exceeded".into())
-                })? == Some(n)
+                siblings.count(c.node, preceding, || work.charge(1))? == Some(n)
             } else if operator == "line-span-gt?" {
                 line_span(c.node) > n
             } else if operator == "list-items-gt?" {
-                list_items_gt(c.node, n, || Ok(()))?
+                list_items_gt(c.node, n, || work.charge(1))?
             } else {
                 let mut walk = c.node.walk();
                 let count = c
@@ -398,6 +417,10 @@ fn predicates_hold(
             if !passes {
                 return Ok(false);
             }
+        }
+        // An absent optional capture cannot satisfy a numeric predicate.
+        if !present {
+            return Ok(false);
         }
     }
     Ok(true)
@@ -449,7 +472,7 @@ struct FileCtx<'text, 'tree> {
     conditions: crate::query_conditions::Evaluator<'tree>,
     pattern_work: crate::pattern::Work,
     siblings: SiblingPositions,
-    sibling_work: crate::pattern::Work,
+    predicate_work: PredicateBudget,
 }
 
 impl FileCtx<'_, '_> {
@@ -485,7 +508,7 @@ impl FileCtx<'_, '_> {
                         found,
                         self.text.as_bytes(),
                         &mut self.siblings,
-                        &mut self.sibling_work,
+                        &mut self.predicate_work,
                     )? {
                         continue;
                     }
@@ -524,7 +547,7 @@ fn query_lines(
             found,
             ctx.text.as_bytes(),
             &mut ctx.siblings,
-            &mut ctx.sibling_work,
+            &mut ctx.predicate_work,
         )? {
             continue;
         }
@@ -557,7 +580,7 @@ fn capture_ranges(
             found,
             ctx.text.as_bytes(),
             &mut ctx.siblings,
-            &mut ctx.sibling_work,
+            &mut ctx.predicate_work,
         )? {
             continue;
         }
@@ -588,7 +611,7 @@ fn file_condition(
                 found,
                 ctx.text.as_bytes(),
                 &mut ctx.siblings,
-                &mut ctx.sibling_work,
+                &mut ctx.predicate_work,
             )? {
                 // A valid witness establishes existence; later matches cannot change it.
                 // Still reject any overflow encountered while finding that witness.
@@ -688,7 +711,7 @@ fn rule_hits(
                         found,
                         ctx.text.as_bytes(),
                         &mut ctx.siblings,
-                        &mut ctx.sibling_work,
+                        &mut ctx.predicate_work,
                     )? {
                         continue;
                     }
@@ -902,7 +925,7 @@ pub(crate) fn source(
         conditions: crate::query_conditions::Evaluator::new(cursor.match_limit()),
         pattern_work: crate::pattern::Work::default(),
         siblings: SiblingPositions::default(),
-        sibling_work: crate::pattern::Work::default(),
+        predicate_work: PredicateBudget::default(),
     };
     let mut findings = Vec::new();
     let rules: Vec<(Option<usize>, &Rule)> = match only {
@@ -977,7 +1000,7 @@ pub(crate) fn source(
                     found,
                     text.as_bytes(),
                     &mut ctx.siblings,
-                    &mut ctx.sibling_work,
+                    &mut ctx.predicate_work,
                 )
                 .map_err(fail)?
                 {
@@ -1042,12 +1065,13 @@ pub(crate) fn source(
                 // rules constrain its result use. No result analysis otherwise.
                 let mut usage = None;
                 for rule_index in routes.indices() {
-                    // Excluded rules still cost one dispatch visit. Account
-                    // for that work before the active-file filter.
-                    ctx.pattern_work.charge(1).map_err(fail)?;
+                    // Skipping a rule excluded for this file is a constant-time
+                    // lookup bounded by the loaded policy. Charge only active
+                    // rules, so excluded rules cannot exhaust another rule's scan.
                     let Some(position) = active_positions[rule_index] else {
                         continue;
                     };
+                    ctx.pattern_work.charge(1).map_err(fail)?;
                     let (index, rule) = &active[position];
                     let started = Instant::now();
                     let pattern = rule.pattern.as_ref().expect("routed pattern");

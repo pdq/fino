@@ -327,11 +327,13 @@ impl QueryWork {
             let n = n.parse().unwrap_or(usize::MAX);
             // Filtering captures inspects all of them, including non-matching captures.
             self.predicate_work(found.captures.len())?;
+            let mut present = false;
             for capture in found
                 .captures
                 .iter()
                 .filter(|capture| capture.index == *index)
             {
+                present = true;
                 if predicate.operator.as_ref() == "line-span-gt?" {
                     if crate::scan::line_span(capture.node) <= n {
                         return Ok(false);
@@ -370,6 +372,10 @@ impl QueryWork {
                 if !passes {
                     return Ok(false);
                 }
+            }
+            // An absent optional capture cannot satisfy a numeric predicate.
+            if !present {
+                return Ok(false);
             }
         }
         Ok(true)
