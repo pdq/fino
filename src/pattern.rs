@@ -68,9 +68,18 @@ impl Term {
         Ok(true)
     }
 
-    fn has_capture(&self, name: &str) -> bool {
-        (self.kind == Kind::Capture && self.value == name)
-            || self.children.iter().any(|child| child.has_capture(name))
+    /// Named capture names in one charged traversal.
+    fn captures(&self, work: &mut Work) -> Result<BTreeSet<&str>> {
+        let mut names = BTreeSet::new();
+        let mut terms = vec![self];
+        while let Some(term) = terms.pop() {
+            work.charge(1)?;
+            if term.kind == Kind::Capture {
+                names.insert(term.value.as_str());
+            }
+            terms.extend(&term.children);
+        }
+        Ok(names)
     }
 }
 
@@ -652,8 +661,13 @@ impl Pattern {
                 work: &mut work,
             }
             .term(Input::Node(tree.root_node()), true, 0)?;
+            let captures = if constraints.is_empty() {
+                BTreeSet::new()
+            } else {
+                term.captures(&mut work)?
+            };
             for name in constraints.keys() {
-                if name.starts_with('_') || !term.has_capture(name) {
+                if name.starts_with('_') || !captures.contains(name.as_str()) {
                     return Err(format!(
                         "where: {name:?} must name a capture in every pattern alternative"
                     ));

@@ -20,15 +20,26 @@ pub(crate) fn value<'a>(mut node: Node, source: &'a [u8], atom: bool) -> Option<
         node = first;
     }
     let text = std::str::from_utf8(source.get(node.byte_range())?).ok()?;
+    // Elixir normalizes unquoted identifiers and atoms to NFC; quoted
+    // atoms keep their written form.
     match (atom, node.kind()) {
-        (false, "identifier") if !text.is_ascii() => Some(Cow::Owned(text.nfc().collect())),
-        (false, "identifier") | (true, "boolean" | "nil") => Some(Cow::Borrowed(text)),
-        (true, "atom") => text.strip_prefix(':').map(Cow::Borrowed),
+        (false, "identifier") => Some(nfc(text)),
+        // An unquoted operator in a remote call, such as `Kernel.+(a, b)`.
+        (false, "operator_identifier") | (true, "boolean" | "nil") => Some(Cow::Borrowed(text)),
+        (true, "atom") => text.strip_prefix(':').map(nfc),
         (true, "quoted_atom") => quoted(node, text.strip_prefix(':')?),
-        (true, "keyword") => text.trim_end().strip_suffix(':').map(Cow::Borrowed),
+        (true, "keyword") => text.trim_end().strip_suffix(':').map(nfc),
         (true, "quoted_keyword") => quoted(node, text.trim_end().strip_suffix(':')?),
         (false, "string" | "charlist") => quoted(node, text),
         _ => None,
+    }
+}
+
+fn nfc(text: &str) -> Cow<'_, str> {
+    if text.is_ascii() {
+        Cow::Borrowed(text)
+    } else {
+        Cow::Owned(text.nfc().collect())
     }
 }
 
