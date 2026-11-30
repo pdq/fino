@@ -676,6 +676,85 @@ fn pattern_validation_rejects_unsupported_or_mixed_syntax_instead_of_guessing() 
 }
 
 #[test]
+fn unquoted_atoms_compare_after_nfc_but_quoted_atoms_keep_their_spelling() {
+    let rule = r#"id = "atom"
+message = "m"
+query = '''
+((atom) @finding (#atom-eq? @finding "josé"))
+((quoted_atom) @finding (#atom-eq? @finding "josé"))
+((keyword) @finding (#atom-eq? @finding "josé"))
+'''
+"#;
+    let (root, strict) = project("", &[rule]);
+    let (fast, _) = Engine::load_fast(&root.join(".fino/config.toml")).unwrap();
+    // Line 1 is decomposed (e + U+0301); line 2 is quoted decomposed.
+    let source = ":jose\u{301}\n:\"jose\u{301}\"\n[jose\u{301}: 1]\n:josé\n";
+    for engine in [&strict, &fast] {
+        assert_eq!(lines(engine, "a.ex", source), [1, 3, 4]);
+    }
+}
+
+#[test]
+fn unquoted_operator_names_route_remote_operator_calls() {
+    let rule = "id = 'plus'\nmessage = 'm'\npattern = 'Kernel.+(_, _)'\nreport = 'callee'\n";
+    let (root, strict) = project("", &[rule]);
+    let (fast, _) = Engine::load_fast(&root.join(".fino/config.toml")).unwrap();
+    let source = "Kernel.+(a, b)\nKernel.\"+\"(a, b)\nKernel.-(a, b)\n";
+    for engine in [&strict, &fast] {
+        assert_eq!(lines(engine, "a.ex", source), [1, 2]);
+    }
+}
+
+#[test]
+fn embedded_examples_are_not_charged_for_other_rules_routes() {
+    let calls = "p()\n".repeat(8000);
+    let negation = format!(
+        "id = 'negation'\nmessage = 'm'\npattern = '!_'\n[[tests]]\nname = 'one'\ncode = '''\n!ready\n{calls}'''\nexpect = [1]\n"
+    );
+    let mut rules: Vec<String> = (0..256)
+        .map(|n| format!("id = 'p-{n}'\nmessage = 'm'\npattern = 'p()'\n"))
+        .collect();
+    rules.push(negation);
+    let refs: Vec<_> = rules.iter().map(String::as_str).collect();
+    let outcomes = run_tests(&engine(&refs));
+    assert!(
+        outcomes.iter().all(|outcome| outcome.passed),
+        "{outcomes:?}"
+    );
+}
+
+#[test]
+fn numeric_predicates_reject_absent_optional_captures() {
+    let rules = [
+        r#"id = "outer"
+message = "m"
+query = '((call (arguments (list)? @_items)) @finding (#list-items-gt? @_items 2))'
+"#,
+        r#"id = "inner"
+message = "m"
+query = '(call (arguments) @_args) @finding'
+[[conditions]]
+capture = "_args"
+relation = "root"
+query = '((arguments (list)? @_items) (#list-items-gt? @_items 2))'
+expect = "exists"
+"#,
+    ];
+    let (root, strict) = project("", &rules);
+    let (fast, problems) = Engine::load_fast(&root.join(".fino/config.toml")).unwrap();
+    assert!(problems.iter().all(|p| p.errors.is_empty()), "{problems:?}");
+    for engine in [&strict, &fast] {
+        let mut found = lint(engine, "a.ex", "f(:ok)\nf([1, 2, 3])\n")
+            .unwrap()
+            .into_iter()
+            .map(|hit| (hit.rule, hit.line))
+            .collect::<Vec<_>>();
+        found.sort();
+        assert_eq!(found, [("inner".into(), 2), ("outer".into(), 2)]);
+    }
+}
+
+#[test]
 fn sibling_positions_ignore_comments_but_not_real_arguments() {
     let rules = [
         "id = 'first'\nmessage = 'm'\nquery = '((arguments (identifier) @finding) (#preceding-count-eq? @finding 0))'\n",

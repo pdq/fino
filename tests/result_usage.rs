@@ -7,13 +7,20 @@ use std::{
 
 fn project(source: &str) -> (PathBuf, PathBuf) {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
+    // The timestamp keeps a reused PID from loading a previous run's rules.
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("target/test-fixtures")
         .join(format!(
-            "result-usage-{}-{}",
+            "result-usage-{}-{stamp}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
+    fs::create_dir_all(root.parent().unwrap()).unwrap();
+    fs::create_dir(&root).expect("fresh fixture directory");
     fs::create_dir_all(root.join(".fino/rules")).unwrap();
     let config = root.join(".fino/config.toml");
     fs::write(&config, "").unwrap();
@@ -218,7 +225,7 @@ fn sequences_in_unknown_macro_arguments_are_not_proven_executed() {
 }
 
 #[test]
-fn inactive_same_signature_routes_still_have_bounded_work() {
+fn excluded_same_signature_rules_do_not_exhaust_the_active_scan() {
     let source = format!(
         "def run(xs) do\n{} :ok\nend",
         " Sample.transform(xs)\n".repeat(5000)
@@ -227,6 +234,36 @@ fn inactive_same_signature_routes_still_have_bounded_work() {
     for n in 0..512 {
         fs::write(root.join(format!(".fino/rules/excluded-{n}.toml")),
             format!("id = 'excluded-{n}'\nmessage = 'm'\npattern = 'Sample.transform(...)'\ninclude = ['other.ex']\n")).unwrap();
+    }
+    for fast in [false, true] {
+        let (engine, _) = if fast {
+            Engine::load_fast(&config)
+        } else {
+            Engine::load(&config, None)
+        }
+        .unwrap();
+        let report = engine
+            .scan(&root, Some(&["sample.ex".into()]), 1, &Snapshot::default())
+            .unwrap();
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.findings.len(), 5000);
+        assert!(report.findings.iter().all(|f| f.rule == "discarded"));
+    }
+}
+
+#[test]
+fn active_same_signature_routes_have_bounded_work() {
+    let source = format!(
+        "def run(xs) do\n{} :ok\nend",
+        " Sample.transform(xs)\n".repeat(5000)
+    );
+    let (root, config) = project(&source);
+    for n in 0..512 {
+        fs::write(
+            root.join(format!(".fino/rules/active-{n}.toml")),
+            format!("id = 'active-{n}'\nmessage = 'm'\npattern = 'Sample.transform(:never)'\n"),
+        )
+        .unwrap();
     }
     for fast in [false, true] {
         let (engine, _) = if fast {
