@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.0](https://github.com/pdq/fino/compare/v0.1.2...v0.2.0) (2026-12-01)
+
+
+### Features
+
+* add Elixir-shaped lint patterns [PLT-4714] ([#21](https://github.com/pdq/fino/issues/21)) ([d6b074d](https://github.com/pdq/fino/commit/d6b074da890aaf4b16b0b1a6c3d6ab3a6b8e16cf))
+
 ## [0.1.2](https://github.com/pdq/fino/compare/v0.1.1...v0.1.2) (2026-11-18)
 
 
