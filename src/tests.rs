@@ -1353,6 +1353,26 @@ fn capture_conditions_validate_both_loading_paths() {
             "capture = '_scope'\nquery = '(identifier)'\nexpect = 'maybe'",
             "unknown variant",
         ),
+        (
+            "capture = '_scope'\nquery = '(identifier)'\nexpect = 'exists'\nrelation = 'children'\nmin_matches = 0",
+            "min_matches",
+        ),
+        (
+            "capture = '_scope'\nquery = '(identifier)'\nexpect = 'exists'\nrelation = 'children'\nmin_matches = -1",
+            "invalid value",
+        ),
+        (
+            "capture = '_scope'\nquery = '(identifier)'\nexpect = 'exists'\nmin_matches = 2",
+            "child-only",
+        ),
+        (
+            "capture = '_scope'\nquery = '(identifier)'\nexpect = 'exists'\nunwrap_singleton = ['block']",
+            "child-only",
+        ),
+        (
+            "capture = '_scope'\nquery = '(identifier)'\nexpect = 'exists'\nrelation = 'children'\nunwrap_singleton = ['no_such_kind']",
+            "unwrap_singleton",
+        ),
     ];
     for (condition, error) in cases {
         let (root, _) = project("", &[]);
@@ -1384,6 +1404,66 @@ fn capture_conditions_validate_both_loading_paths() {
                 .iter()
                 .any(|message| message.contains("conditions require a valid outer query"))
         );
+    }
+}
+
+#[test]
+fn scoped_children_count_roots_once_and_stop_at_threshold() {
+    for (expect, expected) in [("exists", vec![2]), ("absent", vec![1, 3, 4, 4])] {
+        let rule = format!(
+            r#"
+id = "children"
+message = "Children."
+query = '(list) @finding @_scope'
+[[conditions]]
+capture = "_scope"
+relation = "children"
+query = '(identifier) (identifier)'
+min_matches = 2
+expect = '{expect}'
+"#
+        );
+        let (root, strict) = project("", &[&rule]);
+        let (fast, _) = Engine::load_fast(&root.join(".fino/config.toml")).unwrap();
+        for engine in [&strict, &fast] {
+            assert_eq!(
+                lines(engine, "a.ex", "[x]\n[x, y]\n[1, x]\n[[x]]\n"),
+                expected
+            );
+        }
+    }
+    let rule = r#"
+id = "early"
+message = "Early."
+query = '(list) @finding @_scope'
+[[conditions]]
+capture = "_scope"
+relation = "children"
+query = '(identifier)'
+expect = 'exists'
+"#;
+    let (_, engine) = project("", &[rule]);
+    let text = format!("[{}]\n", vec!["x"; 110_000].join(", "));
+    assert_eq!(lines(&engine, "a.ex", &text), [1]);
+}
+
+#[test]
+fn scoped_children_unwrap_singletons_but_not_descendants() {
+    let rule = r#"
+id = "wrapped"
+message = "Wrapped."
+query = '(arguments) @finding @_scope'
+[[conditions]]
+capture = "_scope"
+relation = "children"
+unwrap_singleton = ["block"]
+query = '(identifier)'
+expect = 'exists'
+"#;
+    let (root, strict) = project("", &[rule]);
+    let (fast, _) = Engine::load_fast(&root.join(".fino/config.toml")).unwrap();
+    for engine in [&strict, &fast] {
+        assert_eq!(lines(engine, "a.ex", "foo((x))\nfoo(([x]))\n"), [1]);
     }
 }
 

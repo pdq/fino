@@ -338,19 +338,34 @@ pub struct QueryCondition {
     /// Tree-sitter-recognized single-root patterns; no @finding capture is required.
     /// Optimized wildcard-parent roots with children are unsupported; name the parent kind.
     pub query: String,
-    /// Search the captured node and its descendants (default), or start only at its root.
+    /// Search the capture and its descendants (default), its root only, or each immediate named child.
     #[serde(default)]
     pub relation: QueryRelation,
+    /// Minimum matching direct children; only meaningful for the children relation.
+    #[serde(default = "default_min_matches")]
+    #[schemars(range(min = 1))]
+    pub min_matches: usize,
+    /// Singleton wrapper kinds to remove from each child root.
+    #[serde(default)]
+    pub unwrap_singleton: Vec<String>,
+    /// Child kinds ignored when unwrapping. Defaults to comments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ignore_children: Option<Vec<String>>,
     /// Require a valid witness, or require exhaustive absence of witnesses.
     pub expect: QueryExpectation,
 }
 
-#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, JsonSchema)]
+fn default_min_matches() -> usize {
+    1
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum QueryRelation {
     #[default]
     DescendantOrSelf,
     Root,
+    Children,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, JsonSchema)]

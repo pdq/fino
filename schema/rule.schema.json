@@ -523,18 +523,43 @@
             }
           ]
         },
+        "ignore_children": {
+          "description": "Child kinds ignored when unwrapping. Defaults to comments.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "min_matches": {
+          "description": "Minimum matching direct children; only meaningful for the children relation.",
+          "type": "integer",
+          "format": "uint",
+          "default": 1,
+          "minimum": 1
+        },
         "query": {
           "description": "Tree-sitter-recognized single-root patterns; no @finding capture is required.\nOptimized wildcard-parent roots with children are unsupported; name the parent kind.",
           "type": "string"
         },
         "relation": {
-          "description": "Search the captured node and its descendants (default), or start only at its root.",
+          "description": "Search the capture and its descendants (default), its root only, or each immediate named child.",
           "allOf": [
             {
               "$ref": "#/definitions/QueryRelation"
             }
           ],
           "default": "descendant-or-self"
+        },
+        "unwrap_singleton": {
+          "description": "Singleton wrapper kinds to remove from each child root.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
         }
       },
       "additionalProperties": false,
@@ -555,7 +580,8 @@
       "type": "string",
       "enum": [
         "descendant-or-self",
-        "root"
+        "root",
+        "children"
       ]
     },
     "QueryStage": {
