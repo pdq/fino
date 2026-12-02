@@ -16,8 +16,18 @@ use unicode_normalization::UnicodeNormalization;
 struct CompiledCondition {
     capture: usize,
     query: Arc<Query>,
-    relation: QueryRelation,
+    scope: ConditionScope,
     expect: QueryExpectation,
+}
+
+enum ConditionScope {
+    DescendantOrSelf,
+    Root,
+    Children {
+        min_matches: usize,
+        unwrap: Vec<u16>,
+        ignore: Vec<u16>,
+    },
 }
 
 struct Stage {
@@ -188,10 +198,37 @@ pub(crate) fn compile(
             })?;
             let query = rooted_query_with(&spec.query, compiler)
                 .map_err(|error| format!("query: {error}"))?;
+            if spec.min_matches == 0 {
+                return Err("min_matches: must be positive".into());
+            }
+            if spec.relation != QueryRelation::Children
+                && (spec.min_matches != 1
+                    || !spec.unwrap_singleton.is_empty()
+                    || spec
+                        .ignore_children
+                        .as_deref()
+                        .is_some_and(|ignore| ignore != ["comment"]))
+            {
+                return Err("child-only options require relation = \"children\"".into());
+            }
+            let scope = match spec.relation {
+                QueryRelation::DescendantOrSelf => ConditionScope::DescendantOrSelf,
+                QueryRelation::Root => ConditionScope::Root,
+                QueryRelation::Children => ConditionScope::Children {
+                    min_matches: spec.min_matches,
+                    unwrap: validate_kinds(&spec.unwrap_singleton, "unwrap_singleton")?,
+                    ignore: validate_kinds(
+                        spec.ignore_children
+                            .as_deref()
+                            .unwrap_or(&["comment".into()]),
+                        "ignore_children",
+                    )?,
+                },
+            };
             Ok(CompiledCondition {
                 capture,
                 query,
-                relation: spec.relation,
+                scope,
                 expect: spec.expect,
             })
         })();
@@ -495,8 +532,13 @@ impl<'tree> Evaluator<'tree> {
         Ok(())
     }
 
-    fn unwrap(&mut self, stage: &Stage, mut node: Node<'tree>) -> Result<Node<'tree>> {
-        let profile = std::ptr::from_ref(stage) as usize;
+    fn unwrap(
+        &mut self,
+        profile: usize,
+        unwrap: &[u16],
+        ignore: &[u16],
+        mut node: Node<'tree>,
+    ) -> Result<Node<'tree>> {
         let mut path = Vec::new();
         loop {
             if let Some(&cached) = self.wrappers.get(&(profile, node.id())) {
@@ -505,7 +547,7 @@ impl<'tree> Evaluator<'tree> {
             }
             self.charge(1)?;
             path.push(node.id());
-            if !stage.unwrap.contains(&node.kind_id()) {
+            if !unwrap.contains(&node.kind_id()) {
                 break;
             }
             let mut walk = node.walk();
@@ -513,7 +555,7 @@ impl<'tree> Evaluator<'tree> {
             let mut multiple = false;
             for candidate in node.named_children(&mut walk) {
                 self.charge(1)?;
-                if stage.ignore.contains(&candidate.kind_id()) {
+                if ignore.contains(&candidate.kind_id()) {
                     continue;
                 }
                 if child.replace(candidate).is_some() {
@@ -532,6 +574,34 @@ impl<'tree> Evaluator<'tree> {
         Ok(node)
     }
 
+    fn condition_search(
+        &mut self,
+        query: &Query,
+        node: Node<'tree>,
+        text: &[u8],
+        root_only: bool,
+    ) -> Result<bool> {
+        self.charge(node.descendant_count())?;
+        self.prepare_cursor();
+        let mut witness = false;
+        Search {
+            query,
+            node,
+            text,
+            root_only,
+        }
+        .run(
+            self.cursor.as_mut().expect("prepared cursor"),
+            &mut self.work,
+            |_| {
+                witness = true;
+                true
+            },
+        )
+        .map_err(|error| format!("capture condition {error}"))?;
+        Ok(witness)
+    }
+
     fn stage(
         &mut self,
         stage: &Stage,
@@ -542,7 +612,12 @@ impl<'tree> Evaluator<'tree> {
             .stage_remaining
             .checked_sub(1)
             .ok_or("capture pipeline stage step limit exceeded")?;
-        let node = self.unwrap(stage, node)?;
+        let node = self.unwrap(
+            std::ptr::from_ref(stage) as usize,
+            &stage.unwrap,
+            &stage.ignore,
+            node,
+        )?;
         let key = (std::ptr::from_ref(stage) as usize, node.id());
         if let Some(cached) = self.stages.get(&key) {
             return Ok(cached.clone());
@@ -731,24 +806,43 @@ impl<'tree> Evaluator<'tree> {
             let witness = if let Some(&witness) = self.cache.get(&key) {
                 witness
             } else {
-                self.charge(node.descendant_count())?;
-                self.prepare_cursor();
-                let mut witness = false;
-                Search {
-                    query: &condition.query,
-                    node,
-                    text,
-                    root_only: matches!(condition.relation, QueryRelation::Root),
-                }
-                .run(
-                    self.cursor.as_mut().expect("prepared cursor"),
-                    &mut self.work,
-                    |_| {
-                        witness = true;
-                        true
-                    },
-                )
-                .map_err(|error| format!("capture condition {error}"))?;
+                let witness = match &condition.scope {
+                    ConditionScope::Children {
+                        min_matches,
+                        unwrap,
+                        ignore,
+                    } => {
+                        let mut count = 0;
+                        let mut walk = node.walk();
+                        for child in node.named_children(&mut walk) {
+                            self.charge(1)?;
+                            let child = if unwrap.contains(&child.kind_id()) {
+                                self.unwrap(
+                                    std::ptr::from_ref(condition) as usize,
+                                    unwrap,
+                                    ignore,
+                                    child,
+                                )?
+                            } else {
+                                self.charge(1)?;
+                                child
+                            };
+                            if self.condition_search(&condition.query, child, text, true)? {
+                                count += 1;
+                                if count >= *min_matches {
+                                    break;
+                                }
+                            }
+                        }
+                        count >= *min_matches
+                    }
+                    ConditionScope::Root => {
+                        self.condition_search(&condition.query, node, text, true)?
+                    }
+                    ConditionScope::DescendantOrSelf => {
+                        self.condition_search(&condition.query, node, text, false)?
+                    }
+                };
                 self.cache.insert(key, witness);
                 witness
             };
@@ -933,6 +1027,9 @@ mod tests {
             query: "(identifier)".into(),
             relation: QueryRelation::DescendantOrSelf,
             expect: QueryExpectation::Exists,
+            min_matches: 1,
+            unwrap_singleton: vec![],
+            ignore_children: None,
         }];
         let mut errors = Vec::new();
         let pipeline = compile(
