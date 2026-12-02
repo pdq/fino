@@ -121,6 +121,13 @@
       "description": "Message reported for each finding.",
       "type": "string"
     },
+    "only_inside": {
+      "description": "Keep findings whose start is inside a node captured by this tree-sitter query\n(captures not starting with `_`).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "path_only": {
       "description": "Report one finding at line 1 of every selected file. Use with `include`/`exclude`.",
       "type": "boolean"

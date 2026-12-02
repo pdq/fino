@@ -54,6 +54,7 @@ pub struct Rule {
     pub(crate) scope: Scope,
     pub(crate) masks: Vec<MaskLayer>,
     pub(crate) skip_lines: Option<Cond>,
+    pub(crate) only_inside: Option<Arc<Query>>,
     pub(crate) skip_inside: Option<Arc<Query>>,
     pub(crate) if_file: Option<Cond>,
     pub(crate) unless_file: Option<Cond>,
@@ -423,6 +424,22 @@ fn compile_spec(
     let include = globs(&spec.include).map_err(|e| errors.push(e)).ok();
     let exclude = globs(&spec.exclude).map_err(|e| errors.push(e)).ok();
     let skip_lines = compile_cond("skip_lines", &spec.skip_lines, errors, compiler);
+    let only_inside = spec.only_inside.as_deref().and_then(|q| {
+        compiler
+            .compile(q, false)
+            .and_then(|(query, _)| {
+                if query
+                    .capture_names()
+                    .iter()
+                    .all(|name| name.starts_with('_'))
+                {
+                    return Err("query needs a scope capture without a leading `_`".into());
+                }
+                Ok(query)
+            })
+            .map_err(|e| errors.push(format!("only_inside: {e}")))
+            .ok()
+    });
     let skip_inside = spec.skip_inside.as_deref().and_then(|q| {
         compiler
             .compile(q, false)
@@ -529,6 +546,7 @@ fn compile_spec(
         scope: spec.scope,
         masks,
         skip_lines,
+        only_inside,
         skip_inside,
         if_file,
         unless_file,

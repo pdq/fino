@@ -205,6 +205,7 @@ Choose exactly one matcher: `query`, `regex`, or `path_only = true`.
 | `match_length`               | Inclusive masked-match length bounds: bytes, scalars or graphemes |
 | `prefilter`                  | Cheap regex on raw text before expensive matching                 |
 | `skip_lines` / `skip_inside` | Ignore selected lines or nodes                                    |
+| `only_inside`                | Keep findings inside captured syntax nodes                        |
 | `if_file` / `unless_file`    | File-level regex or query conditions                              |
 | `stages`                     | Root-rebased queries with explicit wrapper unwrapping             |
 | `conditions`                 | Queries scoped to a captured node                                 |

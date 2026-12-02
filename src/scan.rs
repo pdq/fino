@@ -16,6 +16,7 @@ use tree_sitter::{ParseOptions, ParseState, Parser, QueryCursor, StreamingIterat
 const MAX_FINDINGS: usize = 100_000;
 // Bound pattern buffers before filtering, suppression and final finding limits.
 const MAX_INTERMEDIATE_PATTERN_HITS: usize = 100_000;
+const MAX_SCOPE_CAPTURES: usize = 100_000;
 // Bounds Fino-evaluated predicates in ordinary queries, per file.
 const MAX_QUERY_PREDICATE_WORK: usize = 20_000_000;
 
@@ -575,6 +576,7 @@ fn capture_ranges(
     let mut ranges = Vec::new();
     let mut matches = cursor.matches(query, ctx.tree.root_node(), ctx.text.as_bytes());
     while let Some(found) = matches.next() {
+        ctx.predicate_work.charge(1)?;
         if !predicates_hold(
             query,
             found,
@@ -585,12 +587,36 @@ fn capture_ranges(
             continue;
         }
         for capture in found.captures.iter().filter(|c| named[c.index as usize]) {
+            if ranges.len() == MAX_SCOPE_CAPTURES {
+                return Err("scope capture limit exceeded".into());
+            }
             ranges.push(capture.node.byte_range());
         }
     }
     drop(matches);
     check_query_limit(cursor)?;
     Ok(ranges)
+}
+
+// Hits are already sorted by start. Sweep sorted ranges, tracking the furthest
+// end seen so nested and overlapping captures need no per-hit range scan.
+fn filter_inside(hits: &mut Vec<Hit>, mut ranges: Vec<std::ops::Range<usize>>, keep: bool) {
+    if hits.len() == 1 {
+        let inside = ranges.iter().any(|range| range.contains(&hits[0].start));
+        if inside != keep {
+            hits.clear();
+        }
+        return;
+    }
+    ranges.sort_unstable_by_key(|range| range.start);
+    let mut ranges = ranges.into_iter().peekable();
+    let mut end = 0;
+    hits.retain(|hit| {
+        while let Some(range) = ranges.next_if(|range| range.start <= hit.start) {
+            end = end.max(range.end);
+        }
+        (hit.start < end) == keep
+    });
 }
 
 fn file_condition(
@@ -822,9 +848,17 @@ fn rule_hits(
     // A node matched several ways (alternative patterns, repeated captures) is one finding.
     hits.sort_by_key(|h| (h.start, h.end));
     hits.dedup_by_key(|h| (h.start, h.end));
-    if let Some(query) = &rule.skip_inside {
+    if !hits.is_empty()
+        && let Some(query) = &rule.only_inside
+    {
         let ranges = capture_ranges(cursor, query, ctx)?;
-        hits.retain(|h| !ranges.iter().any(|r| r.contains(&h.start)));
+        filter_inside(&mut hits, ranges, true);
+    }
+    if !hits.is_empty()
+        && let Some(query) = &rule.skip_inside
+    {
+        let ranges = capture_ranges(cursor, query, ctx)?;
+        filter_inside(&mut hits, ranges, false);
     }
     if rule.limit == Some(Limit::FirstPerFile) {
         hits.sort_by_key(|h| h.start);
