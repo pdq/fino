@@ -68,6 +68,7 @@ fn auxiliary_queries_fail_closed_when_match_limit_is_exceeded() {
     for condition in [
         format!("mask = {{ query = '{query}' }}"),
         format!("skip_lines = {{ query = '{query}' }}"),
+        format!("only_inside = '{query}'"),
         format!("skip_inside = '{query}'"),
         format!("if_file = {{ query = '{query}' }}"),
         format!("unless_file = {{ query = '{query}' }}"),
@@ -84,6 +85,96 @@ fn auxiliary_queries_fail_closed_when_match_limit_is_exceeded() {
             "{error:?}"
         );
     }
+}
+
+#[test]
+fn only_inside_handles_compound_nested_scopes_and_skip_precedence() {
+    let rule = r#"
+id = "scope"
+message = "scope"
+regex = 'x'
+only_inside = '[(list) (tuple)] @scope'
+skip_inside = '(tuple) @skip'
+"#;
+    let rows = lint(&engine(&[rule]), "lib/a.ex", "x\n[x, {x}, [x]]\n{x}\nx\n").unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|hit| (hit.line, hit.column))
+            .collect::<Vec<_>>(),
+        [(2, 2), (2, 11)]
+    );
+}
+
+#[test]
+fn only_inside_uses_named_captures_and_filters_before_limit_and_suppression() {
+    let rule = r#"
+id = "scope"
+message = "scope"
+regex = 'x'
+only_inside = '(tuple (list) @scope (tuple) @_ignored)'
+limit = "first-per-file"
+"#;
+    // The tuple capture is only a predicate helper, not a scope. The first
+    // eligible hit is then suppressed, without promoting the second.
+    let text = "{x}\n{[x], {x}} # fino:disable-line scope\n{[x], {x}}\n";
+    assert!(lines(&engine(&[rule]), "lib/a.ex", text).is_empty());
+    let unlimited = rule.replace("limit = \"first-per-file\"", "");
+    assert_eq!(lines(&engine(&[&unlimited]), "lib/a.ex", text), [3]);
+}
+
+#[test]
+fn only_inside_rejects_invalid_query_and_unknown_fields() {
+    let root = fixture();
+    let path = root.join("invalid.toml");
+    for field in [
+        "only_inside = '(not_a_node) @scope'",
+        "only_inside = '(list) @_helper'",
+        "only_insid = '(list) @scope'",
+    ] {
+        fs::write(
+            &path,
+            format!("id = 'invalid'\nmessage = 'm'\nregex = 'x'\n{field}\n"),
+        )
+        .unwrap();
+        let (rule, problems) = compile_rule(&path);
+        assert!(rule.is_none() && !problems.errors.is_empty(), "{field}");
+    }
+}
+
+#[test]
+fn only_inside_does_not_run_an_auxiliary_query_without_hits() {
+    let rule = r#"
+id = "scope"
+message = "scope"
+regex = 'absent'
+only_inside = '(list (identifier) @a (identifier) @b)'
+"#;
+    let text = format!("x = [{}]\n", vec!["value"; 50].join(", "));
+    let engine = engine(&[rule]);
+    let (mut parser, mut cursor) = scan::worker();
+    cursor.set_match_limit(1);
+    assert!(
+        scan::source(&engine, None, &mut parser, &mut cursor, "example.ex", &text)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn only_inside_fails_when_scope_captures_exceed_the_limit() {
+    let rule = r#"
+id = "scope"
+message = "scope"
+regex = 'first'
+only_inside = '(identifier) @scope'
+"#;
+    let mut text = String::from("first\n");
+    text.push_str(&"value\n".repeat(100_000));
+    let error = lint(&engine(&[rule]), "lib/a.ex", &text).unwrap_err();
+    assert!(
+        error.message.contains("scope capture limit exceeded"),
+        "{error:?}"
+    );
 }
 
 #[test]

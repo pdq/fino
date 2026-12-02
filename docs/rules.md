@@ -117,8 +117,15 @@ cannot include files excluded by the project.
 | `include`, `exclude`, `if_path` | Narrow eligible root-relative paths        |
 | `if_file`, `unless_file`        | Gate the whole file using regex or query   |
 | `skip_lines`                    | Drop findings on selected lines            |
+| `only_inside`                   | Keep findings inside captured syntax nodes |
 | `skip_inside`                   | Drop findings inside captured syntax nodes |
 | `limit = "first-per-file"`      | Keep the first match before suppression    |
+
+`only_inside` and `skip_inside` are tree-sitter queries. They use captures
+whose names do not start with `_`; `only_inside` requires at least one such
+capture. A finding is inside when its start byte is
+within a captured node's half-open range. `only_inside` runs first, then
+`skip_inside`, then `limit`. Suppression comments apply after the limit.
 
 Each `[[tests]]` needs `name`, valid Elixir `code`, and `expect`: the one-based
 line of every finding, repeated for multiple findings on one line. `expect = []`
