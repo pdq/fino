@@ -143,6 +143,10 @@ pub struct RuleFile {
     /// Drop findings on lines matching this condition.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skip_lines: Option<Condition>,
+    /// Keep findings whose start is inside a node captured by this tree-sitter query
+    /// (captures not starting with `_`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub only_inside: Option<String>,
     /// Drop findings located inside nodes captured by this tree-sitter query
     /// (captures not starting with `_`), e.g. everything inside `quote do ... end`.
     #[serde(default, skip_serializing_if = "Option::is_none")]

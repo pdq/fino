@@ -68,6 +68,7 @@ fn auxiliary_queries_fail_closed_when_match_limit_is_exceeded() {
     for condition in [
         format!("mask = {{ query = '{query}' }}"),
         format!("skip_lines = {{ query = '{query}' }}"),
+        format!("only_inside = '{query}'"),
         format!("skip_inside = '{query}'"),
         format!("if_file = {{ query = '{query}' }}"),
         format!("unless_file = {{ query = '{query}' }}"),
@@ -84,6 +85,161 @@ fn auxiliary_queries_fail_closed_when_match_limit_is_exceeded() {
             "{error:?}"
         );
     }
+}
+
+#[test]
+fn only_inside_handles_compound_nested_scopes_and_skip_precedence() {
+    let rule = r#"
+id = "scope"
+message = "scope"
+regex = 'x'
+only_inside = '[(list) (tuple)] @scope'
+skip_inside = '(tuple) @skip'
+"#;
+    let rows = lint(&engine(&[rule]), "lib/a.ex", "x\n[x, {x}, [x]]\n{x}\nx\n").unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|hit| (hit.line, hit.column))
+            .collect::<Vec<_>>(),
+        [(2, 2), (2, 11)]
+    );
+}
+
+#[test]
+fn only_inside_uses_named_captures_and_filters_before_limit_and_suppression() {
+    let rule = r#"
+id = "scope"
+message = "scope"
+regex = 'x'
+only_inside = '(tuple (list) @scope (tuple) @_ignored)'
+limit = "first-per-file"
+"#;
+    // The tuple capture is only a predicate helper, not a scope. The first
+    // eligible hit is then suppressed, without promoting the second.
+    let text = "{x}\n{[x], {x}} # fino:disable-line scope\n{[x], {x}}\n";
+    assert!(lines(&engine(&[rule]), "lib/a.ex", text).is_empty());
+    let unlimited = rule.replace("limit = \"first-per-file\"", "");
+    assert_eq!(lines(&engine(&[&unlimited]), "lib/a.ex", text), [3]);
+}
+
+#[test]
+fn scope_filters_use_original_offsets_after_mask_removal() {
+    let text = "\"pádding\"; [x]; x\n\"more\"; [x]; x\n";
+    let list_starts = text.match_indices("[x]").map(|(offset, _)| offset + 1);
+    let outside_starts = text.match_indices("; x").map(|(offset, _)| offset + 2);
+    for (filter, expected) in [
+        ("only_inside", list_starts.collect::<Vec<_>>()),
+        ("skip_inside", outside_starts.collect()),
+    ] {
+        for scope in ["file", "line"] {
+            let rule = format!(
+                r#"
+id = "scope"
+message = "scope"
+regex = 'x'
+scope = "{scope}"
+mask = {{ nodes = ["string"], with = "" }}
+{filter} = '(list) @scope'
+"#
+            );
+            let rows = lint(&engine(&[&rule]), "lib/a.ex", text).unwrap();
+            assert_eq!(
+                rows.iter().map(|row| row.start_byte).collect::<Vec<_>>(),
+                expected
+            );
+            for row in rows {
+                assert_eq!(&text[row.start_byte..row.end_byte], "x");
+                let line_start = text[..row.start_byte].rfind('\n').map_or(0, |i| i + 1);
+                assert_eq!(row.column, row.start_byte - line_start + 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn mask_offsets_handle_removed_and_inserted_boundaries() {
+    use crate::mask::{Layer, apply};
+
+    let removed = apply(
+        "\"abc\"",
+        &[Layer {
+            ranges: std::iter::once(1..4).collect(),
+            with: None,
+            fill: false,
+        }],
+    );
+    assert_eq!(removed.text, "\"\"");
+    assert_eq!(removed.source_range(0..1), 0..1);
+    assert_eq!(removed.source_range(1..2), 4..5);
+    assert_eq!(removed.source_range(1..1), 4..4);
+    assert_eq!(removed.source_range(0..2), 0..5);
+
+    let filled = apply(
+        "\n\nx",
+        &[Layer {
+            ranges: std::iter::once(0..2).collect(),
+            with: Some(b'='),
+            fill: true,
+        }],
+    );
+    assert_eq!(filled.text, "\n=\nx");
+    assert_eq!(filled.source_range(1..2), 1..1);
+    assert_eq!(filled.source_range(3..4), 2..3);
+}
+
+#[test]
+fn only_inside_rejects_invalid_query_and_unknown_fields() {
+    let root = fixture();
+    let path = root.join("invalid.toml");
+    for field in [
+        "only_inside = '(not_a_node) @scope'",
+        "only_inside = '(list) @_helper'",
+        "only_insid = '(list) @scope'",
+    ] {
+        fs::write(
+            &path,
+            format!("id = 'invalid'\nmessage = 'm'\nregex = 'x'\n{field}\n"),
+        )
+        .unwrap();
+        let (rule, problems) = compile_rule(&path);
+        assert!(rule.is_none() && !problems.errors.is_empty(), "{field}");
+    }
+}
+
+#[test]
+fn only_inside_does_not_run_an_auxiliary_query_without_hits() {
+    let rule = r#"
+id = "scope"
+message = "scope"
+regex = 'absent'
+only_inside = '(list (identifier) @a (identifier) @b)'
+"#;
+    let text = format!("x = [{}]\n", vec!["value"; 50].join(", "));
+    let engine = engine(&[rule]);
+    let (mut parser, mut cursor) = scan::worker();
+    cursor.set_match_limit(1);
+    assert!(
+        scan::source(&engine, None, &mut parser, &mut cursor, "example.ex", &text)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn only_inside_fails_when_scope_captures_exceed_the_limit() {
+    let rule = r#"
+id = "scope"
+message = "scope"
+regex = 'first'
+only_inside = '(identifier) @scope'
+"#;
+    let mut text = String::from("first\n");
+    text.push_str(&"value\n".repeat(100_000));
+    let error = lint(&engine(&[rule]), "lib/a.ex", &text).unwrap_err();
+    assert!(
+        error.message.contains("scope capture limit exceeded"),
+        "{error:?}"
+    );
 }
 
 #[test]
@@ -2312,7 +2468,7 @@ fn regex_match_length_has_inclusive_ascii_bounds_and_a_safe_scalar_prefilter() {
 }
 
 #[test]
-fn regex_match_length_runs_after_masking_and_keeps_existing_finding_coordinates() {
+fn regex_match_length_uses_masked_text_but_reports_original_coordinates() {
     for scope in ["line", "file"] {
         for (mask, bounds, expected_end) in [
             ("", "min = 4, max = 4", None),
@@ -2320,7 +2476,7 @@ fn regex_match_length_runs_after_masking_and_keeps_existing_finding_coordinates(
             (
                 "mask = { nodes = ['string'], with = '' }",
                 "min = 2, max = 2",
-                Some(6),
+                Some(13),
             ),
         ] {
             let rule = format!(

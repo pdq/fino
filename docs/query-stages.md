@@ -39,7 +39,7 @@ does not select the first successful branch.
 
 Do not combine `branches` with a top-level `query`, `regex`, `path_only`, `stages`,
 `conditions` or `comparisons`. Keep shared file/path filters, `skip_lines`,
-`skip_inside`, `limit`, compatibility aliases and tests at rule level. They apply
+`only_inside`, `skip_inside`, `limit`, compatibility aliases and tests at rule level. They apply
 to the union of branch findings. `first-per-file` is one finding across the whole
 rule, not one per branch; limits still apply before suppression comments.
 

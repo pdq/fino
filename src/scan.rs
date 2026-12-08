@@ -9,6 +9,7 @@ use rayon::prelude::*;
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::Path;
+use std::rc::Rc;
 use std::time::Duration;
 use std::time::Instant;
 use tree_sitter::{ParseOptions, ParseState, Parser, QueryCursor, StreamingIterator, Tree};
@@ -16,6 +17,7 @@ use tree_sitter::{ParseOptions, ParseState, Parser, QueryCursor, StreamingIterat
 const MAX_FINDINGS: usize = 100_000;
 // Bound pattern buffers before filtering, suppression and final finding limits.
 const MAX_INTERMEDIATE_PATTERN_HITS: usize = 100_000;
+const MAX_SCOPE_CAPTURES: usize = 100_000;
 // Bounds Fino-evaluated predicates in ordinary queries, per file.
 const MAX_QUERY_PREDICATE_WORK: usize = 20_000_000;
 
@@ -468,7 +470,7 @@ struct FileCtx<'text, 'tree> {
     tree: &'tree tree_sitter::Tree,
     lines: Lines<'text>,
     regions: Option<Regions>,
-    masked: HashMap<String, String>,
+    masked: HashMap<String, Rc<mask::Masked>>,
     conditions: crate::query_conditions::Evaluator<'tree>,
     pattern_work: crate::pattern::Work,
     siblings: SiblingPositions,
@@ -476,13 +478,16 @@ struct FileCtx<'text, 'tree> {
 }
 
 impl FileCtx<'_, '_> {
-    /// The text a regex rule matches against: masked per the rule, cached per rule.
-    fn subject(&mut self, rule: &Rule, cursor: &mut QueryCursor) -> Result<String> {
+    fn masked_subject(
+        &mut self,
+        rule: &Rule,
+        cursor: &mut QueryCursor,
+    ) -> Result<Option<Rc<mask::Masked>>> {
         if rule.masks.is_empty() {
-            return Ok(self.text.to_string());
+            return Ok(None);
         }
         if let Some(found) = self.masked.get(&rule.id) {
-            return Ok(found.clone());
+            return Ok(Some(Rc::clone(found)));
         }
         let regions = self
             .regions
@@ -525,9 +530,9 @@ impl FileCtx<'_, '_> {
                 fill: mask.fill,
             });
         }
-        let masked = mask::apply(self.text, &layers);
-        self.masked.insert(rule.id.clone(), masked.clone());
-        Ok(masked)
+        let masked = Rc::new(mask::apply(self.text, &layers));
+        self.masked.insert(rule.id.clone(), Rc::clone(&masked));
+        Ok(Some(masked))
     }
 }
 
@@ -575,6 +580,7 @@ fn capture_ranges(
     let mut ranges = Vec::new();
     let mut matches = cursor.matches(query, ctx.tree.root_node(), ctx.text.as_bytes());
     while let Some(found) = matches.next() {
+        ctx.predicate_work.charge(1)?;
         if !predicates_hold(
             query,
             found,
@@ -585,12 +591,36 @@ fn capture_ranges(
             continue;
         }
         for capture in found.captures.iter().filter(|c| named[c.index as usize]) {
+            if ranges.len() == MAX_SCOPE_CAPTURES {
+                return Err("scope capture limit exceeded".into());
+            }
             ranges.push(capture.node.byte_range());
         }
     }
     drop(matches);
     check_query_limit(cursor)?;
     Ok(ranges)
+}
+
+// Hits are already sorted by start. Sweep sorted ranges, tracking the furthest
+// end seen so nested and overlapping captures need no per-hit range scan.
+fn filter_inside(hits: &mut Vec<Hit>, mut ranges: Vec<std::ops::Range<usize>>, keep: bool) {
+    if hits.len() == 1 {
+        let inside = ranges.iter().any(|range| range.contains(&hits[0].start));
+        if inside != keep {
+            hits.clear();
+        }
+        return;
+    }
+    ranges.sort_unstable_by_key(|range| range.start);
+    let mut ranges = ranges.into_iter().peekable();
+    let mut end = 0;
+    hits.retain(|hit| {
+        while let Some(range) = ranges.next_if(|range| range.start <= hit.start) {
+            end = end.max(range.end);
+        }
+        (hit.start < end) == keep
+    });
 }
 
 fn file_condition(
@@ -746,21 +776,30 @@ fn rule_hits(
             if candidates.as_ref().is_some_and(Vec::is_empty) {
                 return Ok(hits);
             }
-            let subject = ctx.subject(rule, cursor)?;
-            let lines = Lines::new(&subject);
+            let masked = ctx.masked_subject(rule, cursor)?;
+            let masked_lines = masked.as_ref().map(|mask| Lines::new(&mask.text));
+            let lines = masked_lines.as_ref().unwrap_or(&ctx.lines);
             let mut push = |line: usize, offset: usize, len: usize| {
                 let base = ctx.lines.starts[line];
-                let width = ctx.lines.line(line).len();
+                let masked_base = lines.starts[line];
+                let width = lines.line(line).len();
+                // Regex diagnostics show only the first line of a match.
+                let range = masked_base + offset..masked_base + (offset + len).min(width);
+                let range = if let Some(mask) = &masked {
+                    mask.source_range(range)
+                } else {
+                    range
+                };
                 hits.push(Hit {
                     line,
-                    column: offset.min(width),
-                    start: base + offset.min(width),
-                    end: base + (offset + len).min(width),
+                    column: range.start - base,
+                    start: range.start,
+                    end: range.end,
                 });
             };
             match rule.scope {
                 Scope::File => {
-                    for found in regex.find_iter(&subject) {
+                    for found in regex.find_iter(lines.text) {
                         let found =
                             found.map_err(|e| format!("regex failed for {}: {e}", rule.id))?;
                         if rule
@@ -802,8 +841,9 @@ fn rule_hits(
     if let Some(skip) = &rule.skip_lines {
         let mut skipped = BTreeSet::new();
         if let Some(regex) = &skip.regex {
-            let subject = ctx.subject(rule, cursor)?;
-            let lines = Lines::new(&subject);
+            let masked = ctx.masked_subject(rule, cursor)?;
+            let masked_lines = masked.as_ref().map(|mask| Lines::new(&mask.text));
+            let lines = masked_lines.as_ref().unwrap_or(&ctx.lines);
             for hit in &hits {
                 if hit.line < lines.count()
                     && regex
@@ -822,9 +862,17 @@ fn rule_hits(
     // A node matched several ways (alternative patterns, repeated captures) is one finding.
     hits.sort_by_key(|h| (h.start, h.end));
     hits.dedup_by_key(|h| (h.start, h.end));
-    if let Some(query) = &rule.skip_inside {
+    if !hits.is_empty()
+        && let Some(query) = &rule.only_inside
+    {
         let ranges = capture_ranges(cursor, query, ctx)?;
-        hits.retain(|h| !ranges.iter().any(|r| r.contains(&h.start)));
+        filter_inside(&mut hits, ranges, true);
+    }
+    if !hits.is_empty()
+        && let Some(query) = &rule.skip_inside
+    {
+        let ranges = capture_ranges(cursor, query, ctx)?;
+        filter_inside(&mut hits, ranges, false);
     }
     if rule.limit == Some(Limit::FirstPerFile) {
         hits.sort_by_key(|h| h.start);
