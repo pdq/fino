@@ -123,6 +123,71 @@ limit = "first-per-file"
 }
 
 #[test]
+fn scope_filters_use_original_offsets_after_mask_removal() {
+    let text = "\"pádding\"; [x]; x\n\"more\"; [x]; x\n";
+    let list_starts = text.match_indices("[x]").map(|(offset, _)| offset + 1);
+    let outside_starts = text.match_indices("; x").map(|(offset, _)| offset + 2);
+    for (filter, expected) in [
+        ("only_inside", list_starts.collect::<Vec<_>>()),
+        ("skip_inside", outside_starts.collect()),
+    ] {
+        for scope in ["file", "line"] {
+            let rule = format!(
+                r#"
+id = "scope"
+message = "scope"
+regex = 'x'
+scope = "{scope}"
+mask = {{ nodes = ["string"], with = "" }}
+{filter} = '(list) @scope'
+"#
+            );
+            let rows = lint(&engine(&[&rule]), "lib/a.ex", text).unwrap();
+            assert_eq!(
+                rows.iter().map(|row| row.start_byte).collect::<Vec<_>>(),
+                expected
+            );
+            for row in rows {
+                assert_eq!(&text[row.start_byte..row.end_byte], "x");
+                let line_start = text[..row.start_byte].rfind('\n').map_or(0, |i| i + 1);
+                assert_eq!(row.column, row.start_byte - line_start + 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn mask_offsets_handle_removed_and_inserted_boundaries() {
+    use crate::mask::{Layer, apply};
+
+    let removed = apply(
+        "\"abc\"",
+        &[Layer {
+            ranges: std::iter::once(1..4).collect(),
+            with: None,
+            fill: false,
+        }],
+    );
+    assert_eq!(removed.text, "\"\"");
+    assert_eq!(removed.source_range(0..1), 0..1);
+    assert_eq!(removed.source_range(1..2), 4..5);
+    assert_eq!(removed.source_range(1..1), 4..4);
+    assert_eq!(removed.source_range(0..2), 0..5);
+
+    let filled = apply(
+        "\n\nx",
+        &[Layer {
+            ranges: std::iter::once(0..2).collect(),
+            with: Some(b'='),
+            fill: true,
+        }],
+    );
+    assert_eq!(filled.text, "\n=\nx");
+    assert_eq!(filled.source_range(1..2), 1..1);
+    assert_eq!(filled.source_range(3..4), 2..3);
+}
+
+#[test]
 fn only_inside_rejects_invalid_query_and_unknown_fields() {
     let root = fixture();
     let path = root.join("invalid.toml");
@@ -2323,7 +2388,7 @@ fn regex_match_length_has_inclusive_ascii_bounds_and_a_safe_scalar_prefilter() {
 }
 
 #[test]
-fn regex_match_length_runs_after_masking_and_keeps_existing_finding_coordinates() {
+fn regex_match_length_uses_masked_text_but_reports_original_coordinates() {
     for scope in ["line", "file"] {
         for (mask, bounds, expected_end) in [
             ("", "min = 4, max = 4", None),
@@ -2331,7 +2396,7 @@ fn regex_match_length_runs_after_masking_and_keeps_existing_finding_coordinates(
             (
                 "mask = { nodes = ['string'], with = '' }",
                 "min = 2, max = 2",
-                Some(6),
+                Some(13),
             ),
         ] {
             let rule = format!(

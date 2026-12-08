@@ -9,6 +9,7 @@ use rayon::prelude::*;
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::Path;
+use std::rc::Rc;
 use std::time::Duration;
 use std::time::Instant;
 use tree_sitter::{ParseOptions, ParseState, Parser, QueryCursor, StreamingIterator, Tree};
@@ -469,7 +470,7 @@ struct FileCtx<'text, 'tree> {
     tree: &'tree tree_sitter::Tree,
     lines: Lines<'text>,
     regions: Option<Regions>,
-    masked: HashMap<String, String>,
+    masked: HashMap<String, Rc<mask::Masked>>,
     conditions: crate::query_conditions::Evaluator<'tree>,
     pattern_work: crate::pattern::Work,
     siblings: SiblingPositions,
@@ -477,13 +478,16 @@ struct FileCtx<'text, 'tree> {
 }
 
 impl FileCtx<'_, '_> {
-    /// The text a regex rule matches against: masked per the rule, cached per rule.
-    fn subject(&mut self, rule: &Rule, cursor: &mut QueryCursor) -> Result<String> {
+    fn masked_subject(
+        &mut self,
+        rule: &Rule,
+        cursor: &mut QueryCursor,
+    ) -> Result<Option<Rc<mask::Masked>>> {
         if rule.masks.is_empty() {
-            return Ok(self.text.to_string());
+            return Ok(None);
         }
         if let Some(found) = self.masked.get(&rule.id) {
-            return Ok(found.clone());
+            return Ok(Some(Rc::clone(found)));
         }
         let regions = self
             .regions
@@ -526,9 +530,9 @@ impl FileCtx<'_, '_> {
                 fill: mask.fill,
             });
         }
-        let masked = mask::apply(self.text, &layers);
-        self.masked.insert(rule.id.clone(), masked.clone());
-        Ok(masked)
+        let masked = Rc::new(mask::apply(self.text, &layers));
+        self.masked.insert(rule.id.clone(), Rc::clone(&masked));
+        Ok(Some(masked))
     }
 }
 
@@ -772,21 +776,30 @@ fn rule_hits(
             if candidates.as_ref().is_some_and(Vec::is_empty) {
                 return Ok(hits);
             }
-            let subject = ctx.subject(rule, cursor)?;
-            let lines = Lines::new(&subject);
+            let masked = ctx.masked_subject(rule, cursor)?;
+            let masked_lines = masked.as_ref().map(|mask| Lines::new(&mask.text));
+            let lines = masked_lines.as_ref().unwrap_or(&ctx.lines);
             let mut push = |line: usize, offset: usize, len: usize| {
                 let base = ctx.lines.starts[line];
-                let width = ctx.lines.line(line).len();
+                let masked_base = lines.starts[line];
+                let width = lines.line(line).len();
+                // Regex diagnostics show only the first line of a match.
+                let range = masked_base + offset..masked_base + (offset + len).min(width);
+                let range = if let Some(mask) = &masked {
+                    mask.source_range(range)
+                } else {
+                    range
+                };
                 hits.push(Hit {
                     line,
-                    column: offset.min(width),
-                    start: base + offset.min(width),
-                    end: base + (offset + len).min(width),
+                    column: range.start - base,
+                    start: range.start,
+                    end: range.end,
                 });
             };
             match rule.scope {
                 Scope::File => {
-                    for found in regex.find_iter(&subject) {
+                    for found in regex.find_iter(lines.text) {
                         let found =
                             found.map_err(|e| format!("regex failed for {}: {e}", rule.id))?;
                         if rule
@@ -828,8 +841,9 @@ fn rule_hits(
     if let Some(skip) = &rule.skip_lines {
         let mut skipped = BTreeSet::new();
         if let Some(regex) = &skip.regex {
-            let subject = ctx.subject(rule, cursor)?;
-            let lines = Lines::new(&subject);
+            let masked = ctx.masked_subject(rule, cursor)?;
+            let masked_lines = masked.as_ref().map(|mask| Lines::new(&mask.text));
+            let lines = masked_lines.as_ref().unwrap_or(&ctx.lines);
             for hit in &hits {
                 if hit.line < lines.count()
                     && regex

@@ -99,7 +99,8 @@ Regex uses Rust syntax with look-around support. Literal TOML strings (`'...'`
 or `'''...'''`) preserve backslashes. `scope = "line"` matches each physical
 line separately; the default matches the whole file.
 
-`mask` blanks or removes selected syntax before matching. Choose the policy
+`mask` blanks or removes selected syntax before matching. Finding locations
+and syntax scope filters still use the original source. Choose the policy
 explicitly: a whitespace check may intentionally ignore literal content but
 still check comments. `prefilter` is an optional fast regex on **raw** text,
 before masking. It must accept every true match; a bad prefilter silently loses
