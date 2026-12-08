@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.3.0](https://github.com/pdq/fino/compare/v0.2.0...v0.3.0) (2026-12-08)
+
+
+### Features
+
+* count matching children in scoped queries ([a79d32a](https://github.com/pdq/fino/commit/a79d32a0470c7ce4340dc59b23ec42b7ea600e2a))
+* count scoped children [PLT-4541] ([#24](https://github.com/pdq/fino/issues/24)) ([a79d32a](https://github.com/pdq/fino/commit/a79d32a0470c7ce4340dc59b23ec42b7ea600e2a))
+* scope lint findings [PLT-4541] ([#23](https://github.com/pdq/fino/issues/23)) ([0f37531](https://github.com/pdq/fino/commit/0f3753198dd848924e76eba44ceffa7a3ba3459e))
+
 ## [0.2.0](https://github.com/pdq/fino/compare/v0.1.2...v0.2.0) (2026-12-01)
 
 
