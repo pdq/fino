@@ -101,6 +101,27 @@ can be `exists` or `absent`. Condition captures stay local. The referenced scope
 must contain exactly one binding; missing or repeated bindings reject the outer
 match rather than making an absence test vacuously succeed.
 
+`relation = "children"` matches the root of each immediate named child of the
+scope. `min_matches` is a positive integer, defaulting to 1. Each child counts
+at most once, even when several patterns match. `exists` requires at least the
+threshold; `absent` requires fewer.
+
+```toml
+[[conditions]]
+capture = "_scope"
+relation = "children"
+query = "(identifier)"
+min_matches = 2
+unwrap_singleton = ["block"]
+expect = "exists"
+```
+
+For each child, `unwrap_singleton` uses the same repeated singleton-wrapper
+normalization as stages. `ignore_children` controls which named children are
+ignored during unwrapping and defaults to `["comment"]`. The query still
+matches only the resulting root, not arbitrary descendants. These options and
+non-default `min_matches` are only allowed for `children`.
+
 ## Decoded names and atoms
 
 Do not enumerate Elixir escape spellings in a regular expression. Use:
