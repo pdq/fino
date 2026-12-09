@@ -345,7 +345,8 @@ fn compile_spec(
         })
     } else if !spec.branches.is_empty() {
         let mut text = String::new();
-        for (index, branch) in spec.branches.iter().enumerate() {
+        use rayon::prelude::*;
+        let compile_branch = |branch: &crate::model::QueryBranch| {
             let mut branch_errors = Vec::new();
             let has_pipeline = !branch.stages.is_empty()
                 || !branch.conditions.is_empty()
@@ -374,6 +375,16 @@ fn compile_spec(
             {
                 branch_errors.push("message must not be blank".into());
             }
+            (pipeline, branch_errors)
+        };
+        let compiled: Vec<_> = if spec.branches.len() >= 4 {
+            spec.branches.par_iter().map(compile_branch).collect()
+        } else {
+            spec.branches.iter().map(compile_branch).collect()
+        };
+        for (index, (branch, (pipeline, branch_errors))) in
+            spec.branches.iter().zip(compiled).enumerate()
+        {
             branches.push(Branch {
                 start: text.len(),
                 pipeline,
