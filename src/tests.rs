@@ -1790,6 +1790,53 @@ fn branch_rules_share_filters_limits_and_suppression_identity() {
 }
 
 #[test]
+fn branch_waivers_leave_other_messages_at_the_same_location() {
+    let config = r#"
+[[suppression_dialects]]
+id = "migration"
+next_line = '^# waive (?<targets>.+)$'
+file = '^# waive-file (?<targets>.+)$'
+"#;
+    let rule = r#"
+id = "migration"
+message = "Review the migration."
+
+[[branches]]
+query = "((identifier) @finding (#eq? @finding \"change\"))"
+message = "Review the type change."
+[branches.suppressions]
+migration = ["type-change"]
+
+[[branches]]
+query = "((identifier) @finding (#eq? @finding \"change\"))"
+message = "Review the default."
+[branches.suppressions]
+migration = ["default"]
+"#;
+    let (root, strict) = project(config, &[rule]);
+    let (fast, problems) = Engine::load_fast(&root.join(".fino/config.toml")).unwrap();
+    assert!(problems.iter().all(|p| p.errors.is_empty()), "{problems:?}");
+    for engine in [&strict, &fast] {
+        let hits = lint(engine, "a.ex", "change\n# waive type-change\nchange\n").unwrap();
+        let actual: Vec<_> = hits
+            .iter()
+            .map(|hit| (hit.line, hit.message.as_str()))
+            .collect();
+        assert_eq!(
+            actual,
+            [
+                (1, "Review the default."),
+                (1, "Review the type change."),
+                (3, "Review the default.")
+            ]
+        );
+        let hits = lint(engine, "a.ex", "# waive-file default\nchange\n").unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].message, "Review the type change.");
+    }
+}
+
+#[test]
 fn branch_validation_rejects_mixed_matchers_and_cross_branch_bindings() {
     for (body, expected) in [
         (
@@ -1826,8 +1873,8 @@ fn branch_validation_rejects_mixed_matchers_and_cross_branch_bindings() {
             "branches[0]: conditions[0].capture",
         ),
         (
-            "[[branches]]\nquery = '(integer) @finding'\nmessage = 'ignored'",
-            "unknown field",
+            "[[branches]]\nquery = '(integer) @finding'\nmessage = '  '",
+            "message must not be blank",
         ),
     ] {
         let root = fixture();

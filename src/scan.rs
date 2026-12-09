@@ -466,6 +466,7 @@ impl<'a> Lines<'a> {
 
 /// One file's parse tree plus lazily built masks and directives.
 struct FileCtx<'text, 'tree> {
+    directives: &'text Directives,
     text: &'text str,
     tree: &'tree tree_sitter::Tree,
     lines: Lines<'text>,
@@ -672,27 +673,50 @@ struct Hit {
     column: usize,
     start: usize,
     end: usize,
+    message_branch: Option<usize>,
 }
 
-fn push_query_hit(hits: &mut Vec<Hit>, node: tree_sitter::Node, lines: &Lines) {
+fn push_query_hit(
+    hits: &mut Vec<Hit>,
+    node: tree_sitter::Node,
+    ctx: &FileCtx,
+    branch: &crate::engine::Branch,
+    index: usize,
+) {
     let start = node.start_byte();
-    let line = lines.index(start);
+    let line = ctx.lines.index(start);
+    if !branch.suppressions.is_empty()
+        && ctx
+            .directives
+            .external_disabled(&branch.suppressions, Some(line + 1))
+    {
+        return;
+    }
     hits.push(Hit {
         line,
-        column: start - lines.starts[line],
+        column: start - ctx.lines.starts[line],
         start,
         end: node.end_byte(),
+        message_branch: branch.message.as_ref().map(|_| index),
     });
 }
 
 fn collect_query_hits<'tree>(
-    pipeline: &crate::query_conditions::Pipeline,
+    rule: &Rule,
+    index: usize,
     ctx: &mut FileCtx<'_, 'tree>,
     query: &tree_sitter::Query,
     found: &tree_sitter::QueryMatch<'_, 'tree>,
     capture: Option<u32>,
     hits: &mut Vec<Hit>,
 ) -> Result<()> {
+    let branch = &rule.branches[index];
+    if !branch.suppressions.is_empty()
+        && ctx.directives.external_disabled(&branch.suppressions, None)
+    {
+        return Ok(());
+    }
+    let pipeline = &branch.pipeline;
     if !pipeline.is_empty() {
         match ctx
             .conditions
@@ -700,7 +724,7 @@ fn collect_query_hits<'tree>(
         {
             crate::query_conditions::Outcome::Reject => return Ok(()),
             crate::query_conditions::Outcome::Finding(node) => {
-                push_query_hit(hits, node, &ctx.lines);
+                push_query_hit(hits, node, ctx, branch, index);
                 return Ok(());
             }
             crate::query_conditions::Outcome::Outer => {}
@@ -708,7 +732,7 @@ fn collect_query_hits<'tree>(
     }
     if let Some(capture) = capture {
         for item in found.captures.iter().filter(|c| c.index == capture) {
-            push_query_hit(hits, item.node, &ctx.lines);
+            push_query_hit(hits, item.node, ctx, branch, index);
         }
     }
     Ok(())
@@ -728,6 +752,7 @@ fn rule_hits(
             column: 0,
             start: 0,
             end: 0,
+            message_branch: None,
         }),
         Matcher::Query { query, capture } => {
             let Some(query) = query else {
@@ -746,14 +771,7 @@ fn rule_hits(
                         continue;
                     }
                     let branch = rule.branch_at(query.start_byte_for_pattern(found.pattern_index));
-                    collect_query_hits(
-                        &rule.branches[branch].pipeline,
-                        ctx,
-                        query,
-                        found,
-                        *capture,
-                        &mut hits,
-                    )?;
+                    collect_query_hits(rule, branch, ctx, query, found, *capture, &mut hits)?;
                 }
             }
             if cursor.did_exceed_match_limit() {
@@ -795,6 +813,7 @@ fn rule_hits(
                     column: range.start - base,
                     start: range.start,
                     end: range.end,
+                    message_branch: None,
                 });
             };
             match rule.scope {
@@ -859,9 +878,10 @@ fn rule_hits(
         }
         hits.retain(|h| !skipped.contains(&(h.line + 1)));
     }
-    // A node matched several ways (alternative patterns, repeated captures) is one finding.
-    hits.sort_by_key(|h| (h.start, h.end));
-    hits.dedup_by_key(|h| (h.start, h.end));
+    // Equivalent matches for the same range and message are one finding.
+    let identity = |h: &Hit| (h.start, h.end, rule.message_for(h.message_branch));
+    hits.sort_by_key(identity);
+    hits.dedup_by_key(|hit| identity(hit));
     if !hits.is_empty()
         && let Some(query) = &rule.only_inside
     {
@@ -965,6 +985,7 @@ pub(crate) fn source(
             .map_err(fail)?;
     }
     let mut ctx = FileCtx {
+        directives: &directives,
         text,
         lines: Lines::new(text),
         tree: &tree,
@@ -1055,9 +1076,9 @@ pub(crate) fn source(
                     continue;
                 }
                 let rule = &engine.rules[group.pattern_rule[found.pattern_index]];
-                let branch = &rule.branches[group.pattern_branch[found.pattern_index]];
                 collect_query_hits(
-                    &branch.pipeline,
+                    rule,
+                    group.pattern_branch[found.pattern_index],
                     &mut ctx,
                     query,
                     found,
@@ -1157,6 +1178,7 @@ pub(crate) fn source(
                                 column: span.start - ctx.lines.starts[line],
                                 start: span.start,
                                 end: span.end,
+                                message_branch: None,
                             });
                     }
                     if let Some(index) = index {
@@ -1198,7 +1220,7 @@ pub(crate) fn source(
                 line,
                 column: hit.column + 1,
                 rule: rule.id.clone(),
-                message: rule.message.clone(),
+                message: rule.message_for(hit.message_branch).into(),
                 severity: rule.severity,
                 start_byte: hit.start,
                 end_byte: hit.end,
