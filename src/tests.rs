@@ -911,6 +911,48 @@ expect = "exists"
 }
 
 #[test]
+fn module_path_checks_relative_source_paths_after_query_matching() {
+    let rule = r#"
+id = "module-filename"
+message = "Match the source path."
+query = '((source (call target: (identifier) @_name (arguments . (alias) @finding))) (#any-of? @_name "defmodule" "defprotocol"))'
+
+[module_path]
+umbrella_dir = "apps"
+allow_repeated_basename = true
+acronyms = { GraphQL = "graphql" }
+"#;
+    let (root, strict) = project("", &[rule]);
+    let (fast, problems) = Engine::load_fast(&root.join(".fino/config.toml")).unwrap();
+    assert!(problems.iter().all(|p| p.errors.is_empty()), "{problems:?}");
+    for engine in [&strict, &fast] {
+        let module = "defmodule Shop.GraphQL do\n defmodule Helper, do: :ok\nend";
+        for path in [
+            "lib/shop/graphql.ex",
+            "apps/store/lib/shop/graphql.ex",
+            "lib/shop/graphql/graphql.ex",
+        ] {
+            assert!(lint(engine, path, module).unwrap().is_empty(), "{path}");
+        }
+        let wrong_path = lint(engine, "lib/wrong/graphql.ex", module).unwrap();
+        assert_eq!(wrong_path.len(), 1);
+        assert_eq!(wrong_path[0].line, 1);
+        let test = "defmodule Shop.HTTPClientTest, do: :ok";
+        assert!(
+            lint(engine, "test/shop/http_client/http_client_test.exs", test)
+                .unwrap()
+                .is_empty()
+        );
+        let underscored = "defmodule Shop.My_Test, do: :ok";
+        assert!(
+            lint(engine, "lib/shop/my__test.ex", underscored)
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
+#[test]
 fn sibling_positions_ignore_comments_but_not_real_arguments() {
     let rules = [
         "id = 'first'\nmessage = 'm'\nquery = '((arguments (identifier) @finding) (#preceding-count-eq? @finding 0))'\n",

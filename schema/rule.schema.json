@@ -121,6 +121,17 @@
       "description": "Message reported for each finding.",
       "type": "string"
     },
+    "module_path": {
+      "description": "For a syntax query: report captured Elixir module names that do not\nmatch the source path.",
+      "anyOf": [
+        {
+          "$ref": "#/definitions/ModulePath"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "only_inside": {
       "description": "Keep findings whose start is inside a node captured by this tree-sitter query\n(captures not starting with `_`).",
       "type": [
@@ -423,6 +434,30 @@
           }
         }
       ]
+    },
+    "ModulePath": {
+      "type": "object",
+      "properties": {
+        "acronyms": {
+          "description": "Replace these strings in alias components before converting to snake_case.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "allow_repeated_basename": {
+          "description": "Also allow a context file such as lib/shop/cart/cart.ex.",
+          "type": "boolean"
+        },
+        "umbrella_dir": {
+          "description": "Directory containing umbrella applications, for example \"apps\".",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
     },
     "PathCondition": {
       "type": "object",
