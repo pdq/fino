@@ -297,6 +297,7 @@ struct QueryWork {
     per_query_time: Duration,
     child_counts: HashMap<usize, usize>,
     siblings: crate::scan::SiblingPositions,
+    collisions: crate::aliases::CollisionCache,
 }
 
 impl Default for QueryWork {
@@ -309,14 +310,18 @@ impl Default for QueryWork {
             per_query_time: QUERY_DEADLINE,
             child_counts: HashMap::new(),
             siblings: crate::scan::SiblingPositions::default(),
+            collisions: Default::default(),
         }
     }
 }
 
 impl QueryWork {
     fn predicate_work(&mut self, amount: usize) -> Result<()> {
-        self.predicates = self
-            .predicates
+        Self::charge_predicates(&mut self.predicates, amount)
+    }
+
+    fn charge_predicates(remaining: &mut usize, amount: usize) -> Result<()> {
+        *remaining = remaining
             .checked_sub(amount)
             .ok_or("auxiliary query predicate work limit exceeded")?;
         Ok(())
@@ -350,10 +355,16 @@ impl QueryWork {
         for predicate in query.general_predicates(found.pattern_index) {
             self.predicate_work(1)?;
             if crate::literal::PREDICATES.contains(&predicate.operator.as_ref()) {
-                if !crate::literal::predicate(predicate, found, text, |amount| {
-                    self.predicate_work(amount)?;
-                    progress.check()
-                })? {
+                if !crate::literal::predicate(
+                    predicate,
+                    found,
+                    text,
+                    &mut self.collisions,
+                    |amount| {
+                        Self::charge_predicates(&mut self.predicates, amount)?;
+                        progress.check()
+                    },
+                )? {
                     return Ok(false);
                 }
                 continue;

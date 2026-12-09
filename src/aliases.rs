@@ -1,7 +1,12 @@
 //! Resolve static Elixir aliases visible at a source location.
 use crate::Result;
 use std::borrow::Cow;
+use std::collections::HashMap;
 use tree_sitter::Node;
+
+// File-local results keyed by enclosing module and proposed target. Lexical
+// resolution at the use site still runs before each cache lookup.
+pub(crate) type CollisionCache = HashMap<usize, HashMap<String, bool>>;
 
 struct Declaration<'tree, 'text> {
     node: Node<'tree>,
@@ -154,7 +159,6 @@ fn declaration<'tree, 'text>(
     if let Some(target) = alias_name(argument, text) {
         let short = children
             .next()
-            .filter(|n| n.kind() == "keywords")
             .and_then(|options| explicit_name(options, text))
             .unwrap_or_else(|| target.rsplit('.').next().unwrap_or(target));
         return Ok((first == short).then_some(Declaration {
@@ -184,6 +188,13 @@ fn declaration<'tree, 'text>(
 }
 
 fn explicit_name<'a>(options: Node, text: &'a [u8]) -> Option<&'a str> {
+    let options = match options.kind() {
+        "keywords" => options,
+        "list" => options
+            .named_children(&mut options.walk())
+            .find(|node| node.kind() == "keywords")?,
+        _ => return None,
+    };
     let mut cursor = options.walk();
     options.named_children(&mut cursor).find_map(|pair| {
         let key = pair.child_by_field_name("key")?;
@@ -197,6 +208,7 @@ fn explicit_name<'a>(options: Node, text: &'a [u8]) -> Option<&'a str> {
 pub(crate) fn can_shorten(
     node: Node,
     text: &[u8],
+    collisions: &mut CollisionCache,
     mut account: impl FnMut(usize) -> Result<()>,
 ) -> Result<bool> {
     let Some(name) = alias_name(node, text) else {
@@ -225,8 +237,24 @@ pub(crate) fn can_shorten(
     if resolved != bare {
         return Ok(false);
     }
-    if let Some(binding) = lookup(scope, text, short, &mut account)?
-        && binding.resolved(text, &mut account)? != bare
+    let names = collisions.entry(scope.id()).or_default();
+    if let Some(&safe) = names.get(bare) {
+        return Ok(safe);
+    }
+    let safe = collision_free(scope, short, bare, text, &mut account)?;
+    names.insert(bare.to_owned(), safe);
+    Ok(safe)
+}
+
+fn collision_free(
+    scope: Node,
+    short: &str,
+    bare: &str,
+    text: &[u8],
+    account: &mut impl FnMut(usize) -> Result<()>,
+) -> Result<bool> {
+    if let Some(binding) = lookup(scope, text, short, account)?
+        && binding.resolved(text, account)? != bare
     {
         return Ok(false);
     }
@@ -239,20 +267,26 @@ pub(crate) fn can_shorten(
                 .find(|child| child.kind() == "arguments")
                 .and_then(|args| args.named_children(&mut args.walk()).next())
                 .and_then(|alias| alias_name(alias, text));
-            if nested_name.is_some_and(|nested| nested.rsplit('.').next() == Some(short)) {
+            if nested_name.is_some_and(|nested| nested.split('.').next() == Some(short)) {
                 return Ok(false);
             }
             continue;
         }
-        if let Some(access) = alias_name(item, text)
-            && let Some((_, leaf)) = access.rsplit_once('.')
-            && leaf == short
-            && access.strip_prefix("Elixir.").unwrap_or(access) != bare
-        {
-            return Ok(false);
+        if let Some(access) = alias_name(item, text) {
+            if let Some((_, leaf)) = access.rsplit_once('.')
+                && leaf == short
+                && access.strip_prefix("Elixir.").unwrap_or(access) != bare
+            {
+                return Ok(false);
+            }
+            if access.split('.').next() == Some(short)
+                && resolve_from(item, short, Vec::new(), text, account)? != bare
+            {
+                return Ok(false);
+            }
         }
-        if let Some(binding) = declaration(item, text, short, &mut account)?
-            && binding.resolved(text, &mut account)? != bare
+        if let Some(binding) = declaration(item, text, short, account)?
+            && binding.resolved(text, account)? != bare
         {
             return Ok(false);
         }

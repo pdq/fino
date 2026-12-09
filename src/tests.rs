@@ -943,12 +943,15 @@ alias Library.{Other.Tool, Tool}
 Tool.new([])
 alias Library.{Tool, Other.Tool}
 Tool.new([])
+alias Library.Tool, [as: Builder]
+Builder.new([])
+Tool.new([])
 "#;
     for engine in [&strict, &fast] {
         let hits = lint(engine, "a.ex", source).unwrap();
         assert_eq!(
             hits.iter().map(|hit| hit.line).collect::<Vec<_>>(),
-            [5, 10, 15, 16, 18]
+            [5, 10, 15, 16, 18, 22]
         );
     }
 }
@@ -974,12 +977,15 @@ configure(%{wrapper: %{enabled: true}})
 configure(%{enabled: false})
 configure(name, enabled: true)
 configure(%{enabled: dynamic()})
+configure([enabled: (true)])
+configure(%{("enabled") => true})
+configure([enabled: (dynamic(); true)])
 "#;
     for engine in [&strict, &fast] {
         let hits = lint(engine, "a.ex", source).unwrap();
         assert_eq!(
             hits.iter().map(|hit| hit.line).collect::<Vec<_>>(),
-            [2, 3, 4]
+            [2, 3, 4, 9, 10]
         );
     }
 }
@@ -1010,8 +1016,14 @@ defmodule RenamedImport do
   def run, do: App.Service.Client.get()
 end
 defmodule Nested do
-  defmodule Client, do: :ok
+  defmodule Client.Foo, do: :ok
   def run, do: App.Service.Client.get()
+end
+defmodule RootReferences do
+  def one, do: Agent.Sub.get()
+  def two, do: App.Service.Agent.get()
+  def three, do: Worker.get()
+  def four, do: App.Service.Worker.get()
 end
 defmodule ResolvedCollision do
   alias App.Service, as: App
@@ -1027,6 +1039,11 @@ end
     for engine in [&strict, &fast] {
         let hits = lint(engine, "a.ex", source).unwrap();
         assert_eq!(hits.iter().map(|hit| hit.line).collect::<Vec<_>>(), [3]);
+        let wide = format!(
+            "defmodule Wide do\n  def run do\n{}  end\nend\n",
+            "    App.Service.Client.get()\n".repeat(2_000)
+        );
+        assert_eq!(lint(engine, "a.ex", &wide).unwrap().len(), 2_000);
     }
 }
 

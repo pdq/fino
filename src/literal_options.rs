@@ -56,8 +56,11 @@ fn entries_contain_true(node: Node, key: &str, text: &[u8]) -> bool {
 }
 
 fn pair_matches(name: Option<Node>, value: Option<Node>, key: &str, text: &[u8]) -> bool {
-    value.is_some_and(|node| node.kind() == "boolean" && node.utf8_text(text) == Ok("true"))
-        && name.is_some_and(|node| {
+    use crate::literal::unwrap_singleton;
+    value
+        .and_then(unwrap_singleton)
+        .is_some_and(|node| node.kind() == "boolean" && node.utf8_text(text) == Ok("true"))
+        && name.and_then(unwrap_singleton).is_some_and(|node| {
             let atom = node.kind() != "string";
             crate::literal::value(node, text, atom).as_deref() == Some(key)
         })

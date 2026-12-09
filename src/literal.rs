@@ -14,9 +14,7 @@ pub(crate) const PREDICATES: [&str; 8] = [
     "alias-can-shorten?",
 ];
 
-/// Names are identifiers or quoted remote-call names. Atoms are a distinct
-/// category: a string containing "false" must not be treated as the atom false.
-pub(crate) fn value<'a>(mut node: Node, source: &'a [u8], atom: bool) -> Option<Cow<'a, str>> {
+pub(crate) fn unwrap_singleton(mut node: Node) -> Option<Node> {
     while node.kind() == "block" {
         let mut cursor = node.walk();
         let mut children = node
@@ -28,6 +26,13 @@ pub(crate) fn value<'a>(mut node: Node, source: &'a [u8], atom: bool) -> Option<
         }
         node = first;
     }
+    Some(node)
+}
+
+/// Names are identifiers or quoted remote-call names. Atoms are a distinct
+/// category: a string containing "false" must not be treated as the atom false.
+pub(crate) fn value<'a>(node: Node, source: &'a [u8], atom: bool) -> Option<Cow<'a, str>> {
+    let node = unwrap_singleton(node)?;
     let text = std::str::from_utf8(source.get(node.byte_range())?).ok()?;
     // Elixir normalizes unquoted identifiers and atoms to NFC; quoted
     // atoms keep their written form.
@@ -168,6 +173,7 @@ pub(crate) fn predicate(
     predicate: &tree_sitter::QueryPredicate,
     found: &tree_sitter::QueryMatch,
     source: &[u8],
+    collisions: &mut crate::aliases::CollisionCache,
     mut account: impl FnMut(usize) -> crate::Result<()>,
 ) -> crate::Result<bool> {
     let Some(tree_sitter::QueryPredicateArg::Capture(index)) = predicate.args.first() else {
@@ -184,7 +190,7 @@ pub(crate) fn predicate(
         present = true;
         account(capture.node.byte_range().len())?;
         let matched = if predicate.operator.as_ref() == "alias-can-shorten?" {
-            crate::aliases::can_shorten(capture.node, source, &mut account)?
+            crate::aliases::can_shorten(capture.node, source, collisions, &mut account)?
         } else if predicate.operator.starts_with("alias-") {
             crate::aliases::resolve(capture.node, source, &mut account)?.is_some_and(|resolved| {
                 predicate.args[1..].iter().any(|arg| {

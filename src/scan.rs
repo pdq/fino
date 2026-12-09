@@ -21,18 +21,27 @@ const MAX_SCOPE_CAPTURES: usize = 100_000;
 // Bounds Fino-evaluated predicates in ordinary queries, per file.
 const MAX_QUERY_PREDICATE_WORK: usize = 20_000_000;
 
-struct PredicateBudget(usize);
+struct PredicateBudget {
+    remaining: usize,
+    collisions: crate::aliases::CollisionCache,
+}
 
 impl Default for PredicateBudget {
     fn default() -> Self {
-        Self(MAX_QUERY_PREDICATE_WORK)
+        Self {
+            remaining: MAX_QUERY_PREDICATE_WORK,
+            collisions: Default::default(),
+        }
     }
 }
 
 impl PredicateBudget {
     fn charge(&mut self, amount: usize) -> Result<()> {
-        self.0 = self
-            .0
+        Self::charge_remaining(&mut self.remaining, amount)
+    }
+
+    fn charge_remaining(remaining: &mut usize, amount: usize) -> Result<()> {
+        *remaining = remaining
             .checked_sub(amount)
             .ok_or("query predicate work limit exceeded")?;
         Ok(())
@@ -381,7 +390,9 @@ fn predicates_hold(
     use tree_sitter::QueryPredicateArg::{Capture, String as Text};
     for predicate in query.general_predicates(found.pattern_index) {
         if crate::literal::PREDICATES.contains(&predicate.operator.as_ref()) {
-            if !crate::literal::predicate(predicate, found, text, |amount| work.charge(amount))? {
+            if !crate::literal::predicate(predicate, found, text, &mut work.collisions, |amount| {
+                PredicateBudget::charge_remaining(&mut work.remaining, amount)
+            })? {
                 return Ok(false);
             }
             continue;
