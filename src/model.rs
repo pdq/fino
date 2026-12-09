@@ -112,8 +112,8 @@ pub struct RuleFile {
     /// Optional syntax constraints on named pattern captures.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub r#where: std::collections::BTreeMap<String, PatternCaptureKind>,
-    /// Alternative query pipelines for one logical rule. Findings at the same
-    /// source range are reported once, even when several branches match.
+    /// Alternative query pipelines for one logical rule. Findings with the same
+    /// source range and message are reported once when several branches match.
     /// Cannot be combined with top-level query, stages, conditions or comparisons.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub branches: Vec<QueryBranch>,
@@ -331,6 +331,12 @@ pub struct QueryBranch {
     pub conditions: Vec<QueryCondition>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub comparisons: Vec<BindingComparison>,
+    /// Suppression targets that apply only to findings produced by this branch.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub suppressions: std::collections::BTreeMap<String, Vec<String>>,
+    /// Override the rule's error message for this branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
 }
 
 /// A query evaluated inside exactly one captured node, without exporting captures.

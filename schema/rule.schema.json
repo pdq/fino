@@ -5,7 +5,7 @@
   "type": "object",
   "properties": {
     "branches": {
-      "description": "Alternative query pipelines for one logical rule. Findings at the same\nsource range are reported once, even when several branches match.\nCannot be combined with top-level query, stages, conditions or comparisons.",
+      "description": "Alternative query pipelines for one logical rule. Findings with the same\nsource range and message are reported once when several branches match.\nCannot be combined with top-level query, stages, conditions or comparisons.",
       "type": "array",
       "items": {
         "$ref": "#/definitions/QueryBranch"
@@ -499,6 +499,13 @@
             "$ref": "#/definitions/QueryCondition"
           }
         },
+        "message": {
+          "description": "Override the rule's error message for this branch.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "query": {
           "type": "string"
         },
@@ -506,6 +513,16 @@
           "type": "array",
           "items": {
             "$ref": "#/definitions/QueryStage"
+          }
+        },
+        "suppressions": {
+          "description": "Suppression targets that apply only to findings produced by this branch.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           }
         }
       },
