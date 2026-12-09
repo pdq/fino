@@ -936,10 +936,15 @@ execute(~s|CREATE TABLE has_id ("tenant_id" uuid)|)
 execute(~S"CREATE TABLE has_id (\"tenant_id\" uuid)")
 execute("CREATE TABLE #{name} (id uuid)")
 execute(sql)
+execute(("CREATE TABLE needs_id (id uuid)"))
+execute((log(); "CREATE TABLE needs_id (id uuid)"))
 "#;
     for engine in [&strict, &fast] {
         let hits = lint(engine, "a.ex", source).unwrap();
-        assert_eq!(hits.iter().map(|hit| hit.line).collect::<Vec<_>>(), [3, 4]);
+        assert_eq!(
+            hits.iter().map(|hit| hit.line).collect::<Vec<_>>(),
+            [3, 4, 13]
+        );
     }
 }
 

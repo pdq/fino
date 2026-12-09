@@ -11,9 +11,7 @@ pub(crate) const PREDICATES: [&str; 5] = [
     "sql-create-table-missing-column?",
 ];
 
-/// Names are identifiers or quoted remote-call names. Atoms are a distinct
-/// category: a string containing "false" must not be treated as the atom false.
-pub(crate) fn value<'a>(mut node: Node, source: &'a [u8], atom: bool) -> Option<Cow<'a, str>> {
+fn unwrap_singleton(mut node: Node) -> Option<Node> {
     while node.kind() == "block" {
         let mut cursor = node.walk();
         let mut children = node
@@ -25,6 +23,13 @@ pub(crate) fn value<'a>(mut node: Node, source: &'a [u8], atom: bool) -> Option<
         }
         node = first;
     }
+    Some(node)
+}
+
+/// Names are identifiers or quoted remote-call names. Atoms are a distinct
+/// category: a string containing "false" must not be treated as the atom false.
+pub(crate) fn value<'a>(node: Node, source: &'a [u8], atom: bool) -> Option<Cow<'a, str>> {
+    let node = unwrap_singleton(node)?;
     let text = std::str::from_utf8(source.get(node.byte_range())?).ok()?;
     // Elixir normalizes unquoted identifiers and atoms to NFC; quoted
     // atoms keep their written form.
@@ -161,6 +166,7 @@ fn matches(
 }
 
 fn static_sql<'a>(node: Node, source: &'a [u8]) -> Option<Cow<'a, str>> {
+    let node = unwrap_singleton(node)?;
     let raw = match node.kind() {
         "string" => false,
         "sigil" => {

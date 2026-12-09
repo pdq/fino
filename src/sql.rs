@@ -15,7 +15,10 @@ impl Token<'_> {
 
     fn column(self, expected: &str) -> bool {
         match self {
-            Self::Word(word) => word.eq_ignore_ascii_case(expected),
+            Self::Word(word) => word
+                .bytes()
+                .map(|b| b.to_ascii_lowercase())
+                .eq(expected.bytes()),
             Self::Quoted(name) if name.contains("\"\"") => name.replace("\"\"", "\"") == expected,
             Self::Quoted(name) => name == expected,
             _ => false,
@@ -30,6 +33,30 @@ impl Token<'_> {
 struct Tokens<'a>(&'a str);
 
 impl<'a> Tokens<'a> {
+    fn string(&mut self, backslash_escapes: bool) -> Option<Token<'a>> {
+        loop {
+            self.quoted(b'\'', backslash_escapes)?;
+            let mut rest = self.0;
+            while let Some(comment) = rest
+                .trim_start_matches(|c: char| c.is_ascii_whitespace())
+                .strip_prefix("--")
+            {
+                rest = comment
+                    .find(['\r', '\n'])
+                    .map_or("", |newline| &comment[newline..]);
+                if rest.is_empty() {
+                    break;
+                }
+            }
+            let continuation = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
+            let separator = &self.0[..self.0.len() - continuation.len()];
+            if !separator.contains(['\r', '\n']) || !continuation.starts_with('\'') {
+                return Some(Token::Value);
+            }
+            self.0 = continuation;
+        }
+    }
+
     fn quoted(&mut self, delimiter: u8, backslash_escapes: bool) -> Option<&'a str> {
         let bytes = self.0.as_bytes();
         let mut end = 1;
@@ -81,7 +108,7 @@ impl<'a> Iterator for Tokens<'a> {
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
-            self.0 = self.0.trim_start();
+            self.0 = self.0.trim_start_matches(|c: char| c.is_ascii_whitespace());
             if self.0.starts_with("--") {
                 self.0 = self.0.split_once(['\r', '\n']).map_or("", |(_, rest)| rest);
             } else if self.0.starts_with("/*") {
@@ -95,11 +122,11 @@ impl<'a> Iterator for Tokens<'a> {
             return self.quoted(b'"', false).map(Token::Quoted);
         }
         if first == '\'' {
-            return self.quoted(b'\'', false).map(|_| Token::Value);
+            return self.string(false);
         }
         if self.0.starts_with("E'") || self.0.starts_with("e'") {
             self.0 = &self.0[1..];
-            return self.quoted(b'\'', true).map(|_| Token::Value);
+            return self.string(true);
         }
         if let Some(after_dollar) = self.0.strip_prefix('$')
             && let Some(tag_end) = after_dollar.find(|c: char| c != '_' && !c.is_alphanumeric())
@@ -110,10 +137,10 @@ impl<'a> Iterator for Tokens<'a> {
             self.0 = body.split_once(delimiter).map_or("", |(_, rest)| rest);
             return Some(Token::Value);
         }
-        if first == '_' || first.is_alphanumeric() {
+        if first == '_' || first.is_ascii_alphanumeric() || !first.is_ascii() {
             let end = self
                 .0
-                .find(|c: char| c != '_' && c != '$' && !c.is_alphanumeric())
+                .find(|c: char| c.is_ascii() && c != '_' && c != '$' && !c.is_ascii_alphanumeric())
                 .unwrap_or(self.0.len());
             let word = &self.0[..end];
             self.0 = &self.0[end..];
@@ -207,6 +234,26 @@ pub(crate) fn creates_table_without_column(sql: &str, required: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::creates_table_without_column as missing;
+
+    #[test]
+    fn folds_bare_columns_and_compares_full_identifiers() {
+        assert!(!missing("CREATE TABLE x (TENANT_ID uuid)", "tenant_id"));
+        assert!(missing("CREATE TABLE x (TENANT_ID uuid)", "TENANT_ID"));
+        assert!(!missing(
+            r#"CREATE TABLE x ("TENANT_ID" uuid)"#,
+            "TENANT_ID"
+        ));
+        assert!(missing("CREATE TABLE x (tenant_id💝 uuid)", "tenant_id"));
+    }
+
+    #[test]
+    fn preserves_the_escape_mode_of_continued_strings() {
+        let sql = r"SELECT E'a'
+'\'; CREATE TABLE fake (id uuid);';
+CREATE TABLE real (tenant_id uuid);";
+        assert!(!missing(sql, "tenant_id"));
+        assert!(missing(sql, "id"));
+    }
 
     #[test]
     fn distinguishes_quoted_names_and_column_boundaries() {

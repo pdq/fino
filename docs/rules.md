@@ -15,7 +15,9 @@ literal string or `~s`/`~S` sigil contains a PostgreSQL `CREATE TABLE` without
 the named column. It checks each statement and ignores SQL comments and
 quoted values. The predicate does not resolve interpolation, variables, or
 database state. It checks explicit column lists; it does not infer columns
-from an inherited table or a query.
+from an inherited table or a query. Pass the exact stored column name: bare
+SQL identifiers fold to lowercase, while double-quoted identifiers preserve
+case. Unicode escape identifiers (`U&"..."`) are outside this check's scope.
 
 ## Author and verify
 
