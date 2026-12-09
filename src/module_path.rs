@@ -31,8 +31,11 @@ impl ModulePath {
 
     pub(crate) fn mismatch(&self, name: &str, file: &str) -> bool {
         let mut expected = Vec::new();
-        for component in name.strip_prefix("Elixir.").unwrap_or(name).split('.') {
-            let component = component.trim();
+        let mut components = name.split('.').map(str::trim).peekable();
+        if name.contains('.') && components.peek() == Some(&"Elixir") {
+            components.next();
+        }
+        for component in components {
             if !component.starts_with(char::is_uppercase)
                 || !component.chars().all(|c| c == '_' || c.is_alphanumeric())
             {

@@ -926,6 +926,10 @@ acronyms = { GraphQL = "graphql" }
     let (fast, problems) = Engine::load_fast(&root.join(".fino/config.toml")).unwrap();
     assert!(problems.iter().all(|p| p.errors.is_empty()), "{problems:?}");
     for engine in [&strict, &fast] {
+        for name in ["Elixir.Shop.Cart", "Elixir . Shop.Cart"] {
+            let code = format!("defmodule {name}, do: :ok");
+            assert!(lint(engine, "lib/shop/cart.ex", &code).unwrap().is_empty());
+        }
         let module = "defmodule Shop.GraphQL do\n defmodule Helper, do: :ok\nend";
         for path in [
             "lib/shop/graphql.ex",
@@ -950,6 +954,26 @@ acronyms = { GraphQL = "graphql" }
                 .is_empty()
         );
     }
+}
+
+#[test]
+fn module_path_rejects_elixir_shaped_patterns() {
+    let root = fixture();
+    fs::create_dir_all(&root).unwrap();
+    let path = root.join("pattern.toml");
+    fs::write(
+        &path,
+        "id = 'pattern'\nmessage = 'm'\npattern = 'foo(X)'\n[module_path]\n",
+    )
+    .unwrap();
+    let (rule, problems) = compile_rule(&path);
+    assert!(rule.is_none());
+    assert!(
+        problems
+            .errors
+            .iter()
+            .any(|error| error.contains("module_path requires query or branches"))
+    );
 }
 
 #[test]
