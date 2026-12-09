@@ -938,12 +938,24 @@ execute("CREATE TABLE #{name} (id uuid)")
 execute(sql)
 execute(("CREATE TABLE needs_id (id uuid)"))
 execute((log(); "CREATE TABLE needs_id (id uuid)"))
+execute("""
+  CREA\
+  TE TABLE needs_id (id uuid)
+  """)
+execute(~s"""
+  CREA\
+  TE TABLE has_id (tenant_id uuid)
+  """)
+execute(~s'''
+  CREA\
+  TE TABLE needs_id (id uuid)
+  ''')
 "#;
     for engine in [&strict, &fast] {
         let hits = lint(engine, "a.ex", source).unwrap();
         assert_eq!(
             hits.iter().map(|hit| hit.line).collect::<Vec<_>>(),
-            [3, 4, 13]
+            [3, 4, 13, 15, 23]
         );
     }
 }

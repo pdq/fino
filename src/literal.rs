@@ -193,17 +193,46 @@ fn static_sql<'a>(node: Node, source: &'a [u8]) -> Option<Cow<'a, str>> {
     let closing = node.child_by_field_name("quoted_end")?;
     let end = closing.start_byte();
     let text = std::str::from_utf8(source.get(start..end)?).ok()?;
+    let delimiter = closing.utf8_text(source).ok()?;
+    let text = if matches!(delimiter, "\"\"\"" | "'''") {
+        heredoc_contents(text)?
+    } else {
+        Cow::Borrowed(text)
+    };
     if raw {
-        let delimiter = closing.utf8_text(source).ok()?;
         let escaped = format!("\\{delimiter}");
         if text.contains(&escaped) {
             Some(Cow::Owned(text.replace(&escaped, delimiter)))
         } else {
-            Some(Cow::Borrowed(text))
+            Some(text)
         }
     } else {
-        decode(text)
+        match text {
+            Cow::Borrowed(text) => decode(text),
+            Cow::Owned(text) => decode(&text).map(|decoded| Cow::Owned(decoded.into_owned())),
+        }
     }
+}
+
+fn heredoc_contents(text: &str) -> Option<Cow<'_, str>> {
+    let (_, body) = text.split_once('\n')?;
+    let indentation = body.rsplit('\n').next()?.len();
+    if indentation == 0 {
+        return Some(Cow::Borrowed(body));
+    }
+    let body = &body[..body.len() - indentation];
+    let contents = body
+        .split_inclusive('\n')
+        .map(|line| {
+            let prefix = line
+                .bytes()
+                .take(indentation)
+                .take_while(|b| matches!(b, b' ' | b'\t'))
+                .count();
+            &line[prefix..]
+        })
+        .collect();
+    Some(Cow::Owned(contents))
 }
 
 /// Shared predicate semantics. Scoped queries supply bounded accounting; the
