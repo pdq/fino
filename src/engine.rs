@@ -613,7 +613,11 @@ impl Engine {
         let mut problems = Vec::new();
         let mut ids = BTreeSet::new();
         use rayon::prelude::*;
-        let compiler = QueryCompiler::default();
+        let compiler = if files.len() > 1 {
+            QueryCompiler::with_shared_grammar()
+        } else {
+            QueryCompiler::default()
+        };
         let compiled: Vec<_> = files
             .par_iter()
             .map(|file| compile_rule_with(file, strict, &compiler))

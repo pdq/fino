@@ -599,6 +599,21 @@ extern "C" {
         error_type: *mut TSQueryError,
     ) -> *mut TSQuery;
 }
+#[repr(C)]
+pub struct TSQueryAnalysisIndex {
+    _unused: [u8; 0],
+}
+extern "C" {
+    pub fn ts_query_analysis_index_new(language: *const TSLanguage) -> *mut TSQueryAnalysisIndex;
+    pub fn ts_query_analysis_index_delete(index: *mut TSQueryAnalysisIndex);
+    pub fn ts_query_new_indexed(
+        index: *const TSQueryAnalysisIndex,
+        source: *const ::core::ffi::c_char,
+        source_len: u32,
+        error_offset: *mut u32,
+        error_type: *mut TSQueryError,
+    ) -> *mut TSQuery;
+}
 extern "C" {
     #[doc = " Delete a query, freeing all of the memory that it used."]
     pub fn ts_query_delete(self_: *mut TSQuery);
