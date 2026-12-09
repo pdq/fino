@@ -169,11 +169,11 @@ fn matches(
 
 /// Shared predicate semantics. Scoped queries supply bounded accounting; the
 /// ordinary scanner supplies an infallible callback.
-pub(crate) fn predicate(
+pub(crate) fn predicate<'tree>(
     predicate: &tree_sitter::QueryPredicate,
-    found: &tree_sitter::QueryMatch,
+    found: &tree_sitter::QueryMatch<'_, 'tree>,
     source: &[u8],
-    collisions: &mut crate::aliases::CollisionCache,
+    aliases: &mut crate::aliases::AliasFacts<'tree>,
     mut account: impl FnMut(usize) -> crate::Result<()>,
 ) -> crate::Result<bool> {
     let Some(tree_sitter::QueryPredicateArg::Capture(index)) = predicate.args.first() else {
@@ -190,9 +190,9 @@ pub(crate) fn predicate(
         present = true;
         account(capture.node.byte_range().len())?;
         let matched = if predicate.operator.as_ref() == "alias-can-shorten?" {
-            crate::aliases::can_shorten(capture.node, source, collisions, &mut account)?
+            crate::aliases::can_shorten(capture.node, source, aliases, &mut account)?
         } else if predicate.operator.starts_with("alias-") {
-            crate::aliases::resolve(capture.node, source, &mut account)?.is_some_and(|resolved| {
+            crate::aliases::resolve(capture.node, source, aliases, &mut account)?.is_some_and(|resolved| {
                 predicate.args[1..].iter().any(|arg| {
                     matches!(arg, tree_sitter::QueryPredicateArg::String(name) if name.as_ref() == resolved.as_ref())
                 })

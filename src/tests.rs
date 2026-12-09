@@ -1075,9 +1075,9 @@ end
         assert_eq!(hits.iter().map(|hit| hit.line).collect::<Vec<_>>(), [4, 25]);
         let wide = format!(
             "defmodule Wide do\n  def run do\n{}  end\nend\n",
-            "    App.Service.Client.get()\n".repeat(2_000)
+            "    App.Service.Client.get()\n".repeat(7_000)
         );
-        assert_eq!(lint(engine, "a.ex", &wide).unwrap().len(), 2_000);
+        assert_eq!(lint(engine, "a.ex", &wide).unwrap().len(), 7_000);
     }
 }
 

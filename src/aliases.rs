@@ -4,32 +4,38 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
-// File-local results keyed by enclosing module and proposed target. Lexical
-// resolution at the use site still runs before each cache lookup.
-pub(crate) type CollisionCache = HashMap<usize, HashMap<String, bool>>;
-
-struct Declaration<'tree, 'text> {
-    node: Node<'tree>,
-    target: &'text str,
-    grouped_tail: Option<&'text str>,
+#[derive(Default)]
+pub(crate) struct AliasFacts<'tree> {
+    // Build each lexical scope once, including scopes with no aliases.
+    scopes: HashMap<usize, HashMap<String, Vec<Declaration<'tree>>>>,
+    collisions: HashMap<usize, HashMap<String, bool>>,
 }
 
-pub(crate) fn resolve<'a>(
-    position: Node,
+#[derive(Clone, Copy)]
+struct Declaration<'tree> {
+    node: Node<'tree>,
+    target: Node<'tree>,
+    grouped_tail: Option<Node<'tree>>,
+}
+
+pub(crate) fn resolve<'tree, 'a>(
+    position: Node<'tree>,
     text: &'a [u8],
+    facts: &mut AliasFacts<'tree>,
     mut account: impl FnMut(usize) -> Result<()>,
 ) -> Result<Option<Cow<'a, str>>> {
     let Some(name) = alias_name(position, text) else {
         return Ok(None);
     };
-    resolve_from(position, name, Vec::new(), text, &mut account).map(Some)
+    resolve_from(position, name, Vec::new(), text, facts, &mut account).map(Some)
 }
 
-fn resolve_from<'a>(
-    mut position: Node,
+fn resolve_from<'tree, 'a>(
+    mut position: Node<'tree>,
     mut name: &'a str,
     mut suffixes: Vec<&'a str>,
     text: &'a [u8],
+    facts: &mut AliasFacts<'tree>,
     account: &mut impl FnMut(usize) -> Result<()>,
 ) -> Result<Cow<'a, str>> {
     loop {
@@ -39,18 +45,18 @@ fn resolve_from<'a>(
             name = suffix;
             break;
         }
-        let Some(declaration) = lookup(position, text, first.trim(), account)? else {
+        let Some(declaration) = lookup(position, text, first.trim(), facts, account)? else {
             break;
         };
         if !suffix.is_empty() {
             suffixes.push(suffix);
         }
         if let Some(tail) = declaration.grouped_tail {
-            suffixes.push(tail);
+            suffixes.push(alias_text(tail, text)?);
         }
         // The target of an alias is resolved at the declaration, before that
         // declaration is visible. Each step moves backward in the source.
-        name = declaration.target;
+        name = alias_text(declaration.target, text)?;
         position = declaration.node;
     }
     if suffixes.is_empty() {
@@ -64,20 +70,31 @@ fn resolve_from<'a>(
     Ok(Cow::Owned(resolved))
 }
 
-impl<'text> Declaration<'_, 'text> {
-    fn resolved(
+impl<'tree> Declaration<'tree> {
+    fn resolved<'text>(
         &self,
         text: &'text [u8],
+        facts: &mut AliasFacts<'tree>,
         account: &mut impl FnMut(usize) -> Result<()>,
     ) -> Result<Cow<'text, str>> {
         resolve_from(
             self.node,
-            self.target,
-            self.grouped_tail.into_iter().collect(),
+            alias_text(self.target, text)?,
+            self.grouped_tail
+                .map(|tail| alias_text(tail, text))
+                .transpose()?
+                .into_iter()
+                .collect(),
             text,
+            facts,
             account,
         )
     }
+}
+
+fn alias_text<'text>(node: Node, text: &'text [u8]) -> Result<&'text str> {
+    node.utf8_text(text)
+        .map_err(|_| "invalid alias text".into())
 }
 
 fn alias_name<'a>(node: Node, text: &'a [u8]) -> Option<&'a str> {
@@ -95,12 +112,13 @@ fn normalize_alias(name: &str) -> Cow<'_, str> {
     }
 }
 
-fn lookup<'tree, 'text>(
+fn lookup<'tree>(
     mut position: Node<'tree>,
-    text: &'text [u8],
+    text: &[u8],
     first: &str,
+    facts: &mut AliasFacts<'tree>,
     account: &mut impl FnMut(usize) -> Result<()>,
-) -> Result<Option<Declaration<'tree, 'text>>> {
+) -> Result<Option<Declaration<'tree>>> {
     while let Some(parent) = position.parent() {
         account(1)?;
         let sibling_clause = matches!(
@@ -120,19 +138,26 @@ fn lookup<'tree, 'text>(
                     | "after_block"
             )
         {
-            let mut cursor = parent.walk();
-            let mut latest = None;
-            for item in parent.named_children(&mut cursor) {
-                account(1)?;
-                if item.id() == position.id() {
-                    break;
+            let bindings = match facts.scopes.entry(parent.id()) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let mut bindings = HashMap::<String, Vec<Declaration>>::new();
+                    for item in parent.named_children(&mut parent.walk()) {
+                        account(1)?;
+                        declarations(item, text, account, |short, binding| {
+                            bindings.entry(short.to_owned()).or_default().push(binding);
+                        })?;
+                    }
+                    entry.insert(bindings)
                 }
-                if let Some(binding) = declaration(item, text, first, account)? {
-                    latest = Some(binding);
+            };
+            if let Some(declarations) = bindings.get(first) {
+                account(declarations.len().ilog2() as usize + 1)?;
+                let index = declarations
+                    .partition_point(|binding| binding.node.start_byte() < position.start_byte());
+                if index > 0 {
+                    return Ok(Some(declarations[index - 1]));
                 }
-            }
-            if latest.is_some() {
-                return Ok(latest);
             }
         }
         position = parent;
@@ -140,25 +165,25 @@ fn lookup<'tree, 'text>(
     Ok(None)
 }
 
-fn declaration<'tree, 'text>(
+fn declarations<'tree>(
     node: Node<'tree>,
-    text: &'text [u8],
-    first: &str,
+    text: &[u8],
     account: &mut impl FnMut(usize) -> Result<()>,
-) -> Result<Option<Declaration<'tree, 'text>>> {
+    mut visit: impl FnMut(&str, Declaration<'tree>),
+) -> Result<()> {
     if call_name(node, text) != Some("alias") {
-        return Ok(None);
+        return Ok(());
     }
     account(node.byte_range().len())?;
     let Some(args) = alias_arguments(node) else {
-        return Ok(None);
+        return Ok(());
     };
     let mut cursor = args.walk();
     let mut children = args
         .named_children(&mut cursor)
         .filter(|n| n.kind() != "comment");
     let Some(argument) = children.next() else {
-        return Ok(None);
+        return Ok(());
     };
     if let Some(target) = alias_name(argument, text) {
         let short = children
@@ -171,30 +196,37 @@ fn declaration<'tree, 'text>(
             })
             .unwrap_or_else(|| target.rsplit('.').next().unwrap_or(target))
             .trim();
-        return Ok((first == short).then_some(Declaration {
-            node,
-            target,
-            grouped_tail: None,
-        }));
+        visit(
+            short,
+            Declaration {
+                node,
+                target: argument,
+                grouped_tail: None,
+            },
+        );
+        return Ok(());
     }
-    let grouped = || {
-        let prefix = alias_name(argument.child_by_field_name("left")?, text)?;
-        let members = argument
+    if let Some(target) = argument
+        .child_by_field_name("left")
+        .filter(|child| child.kind() == "alias")
+        && let Some(members) = argument
             .child_by_field_name("right")
-            .filter(|child| child.kind() == "tuple")?;
-        let mut cursor = members.walk();
-        let member = members
-            .named_children(&mut cursor)
-            .filter_map(|item| alias_name(item, text))
-            .filter(|name| name.rsplit('.').next().map(str::trim) == Some(first))
-            .last()?;
-        Some(Declaration {
-            node,
-            target: prefix,
-            grouped_tail: Some(member),
-        })
-    };
-    Ok(grouped())
+            .filter(|child| child.kind() == "tuple")
+    {
+        for member in members.named_children(&mut members.walk()) {
+            if let Some(short) = alias_name(member, text).and_then(|name| name.rsplit('.').next()) {
+                visit(
+                    short.trim(),
+                    Declaration {
+                        node,
+                        target,
+                        grouped_tail: Some(member),
+                    },
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 fn alias_arguments(node: Node) -> Option<Node> {
@@ -221,10 +253,10 @@ fn explicit_binding<'tree>(options: Node<'tree>, text: &[u8]) -> Option<Node<'tr
     })
 }
 
-pub(crate) fn can_shorten(
-    node: Node,
+pub(crate) fn can_shorten<'tree>(
+    node: Node<'tree>,
     text: &[u8],
-    collisions: &mut CollisionCache,
+    facts: &mut AliasFacts<'tree>,
     mut account: impl FnMut(usize) -> Result<()>,
 ) -> Result<bool> {
     let Some(name) = alias_name(node, text) else {
@@ -248,30 +280,38 @@ pub(crate) fn can_shorten(
         return Ok(false);
     };
     let bare = name.strip_prefix("Elixir.").unwrap_or(&name);
-    let Some(resolved) = resolve(node, text, &mut account)? else {
+    let Some(resolved) = resolve(node, text, facts, &mut account)? else {
         return Ok(false);
     };
     if resolved != bare {
         return Ok(false);
     }
-    let names = collisions.entry(scope.id()).or_default();
-    if let Some(&safe) = names.get(bare) {
+    if let Some(&safe) = facts
+        .collisions
+        .get(&scope.id())
+        .and_then(|names| names.get(bare))
+    {
         return Ok(safe);
     }
-    let safe = collision_free(scope, short, bare, text, &mut account)?;
-    names.insert(bare.to_owned(), safe);
+    let safe = collision_free(scope, short, bare, text, facts, &mut account)?;
+    facts
+        .collisions
+        .entry(scope.id())
+        .or_default()
+        .insert(bare.to_owned(), safe);
     Ok(safe)
 }
 
-fn collision_free(
-    scope: Node,
+fn collision_free<'tree>(
+    scope: Node<'tree>,
     short: &str,
     bare: &str,
     text: &[u8],
+    facts: &mut AliasFacts<'tree>,
     account: &mut impl FnMut(usize) -> Result<()>,
 ) -> Result<bool> {
-    if let Some(binding) = lookup(scope, text, short, account)?
-        && binding.resolved(text, account)? != bare
+    if let Some(binding) = lookup(scope, text, short, facts, account)?
+        && binding.resolved(text, facts, account)? != bare
     {
         return Ok(false);
     }
@@ -309,16 +349,23 @@ fn collision_free(
                 return Ok(false);
             }
             if access.split('.').next() == Some(short)
-                && resolve_from(item, short, Vec::new(), text, account)? != bare
+                && resolve_from(item, short, Vec::new(), text, facts, account)? != bare
             {
                 return Ok(false);
             }
         }
-        if !nested
-            && let Some(binding) = declaration(item, text, short, account)?
-            && binding.resolved(text, account)? != bare
-        {
-            return Ok(false);
+        if !nested {
+            let mut binding = None;
+            declarations(item, text, account, |name, declaration| {
+                if name == short {
+                    binding = Some(declaration);
+                }
+            })?;
+            if let Some(binding) = binding
+                && binding.resolved(text, facts, account)? != bare
+            {
+                return Ok(false);
+            }
         }
         if form == Some("alias")
             && let Some(args) = alias_arguments(item)
