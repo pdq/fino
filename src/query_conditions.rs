@@ -515,6 +515,7 @@ impl<'tree> Binding<'tree> {
 }
 
 pub(crate) struct Evaluator<'tree> {
+    root: Node<'tree>,
     cursor: Option<QueryCursor>,
     match_limit: u32,
     cache: HashMap<(usize, usize), bool>,
@@ -527,8 +528,9 @@ pub(crate) struct Evaluator<'tree> {
 }
 
 impl<'tree> Evaluator<'tree> {
-    pub(crate) fn new(match_limit: u32) -> Self {
+    pub(crate) fn new(root: Node<'tree>, match_limit: u32) -> Self {
         Self {
+            root,
             cursor: None,
             match_limit,
             cache: HashMap::new(),
@@ -886,9 +888,18 @@ impl<'tree> Evaluator<'tree> {
                         stop_at,
                     } => {
                         let mut count = 0;
-                        let mut ancestor = node.parent();
-                        while let Some(parent) = ancestor {
-                            self.charge(1)?;
+                        let mut path = Vec::new();
+                        let mut current = self.root;
+                        while current != node {
+                            // The native descent may inspect each child to find
+                            // the one containing the capture.
+                            self.charge(current.child_count().max(1))?;
+                            path.push(current);
+                            current = current
+                                .child_with_descendant(node)
+                                .ok_or("capture lies outside its syntax tree")?;
+                        }
+                        for parent in path.into_iter().rev() {
                             if let Some(boundary) = stop_at
                                 && self.ancestor_matches(boundary, parent, text)?
                             {
@@ -900,7 +911,6 @@ impl<'tree> Evaluator<'tree> {
                                     break;
                                 }
                             }
-                            ancestor = parent.parent();
                         }
                         count >= *min_matches
                     }
@@ -1069,7 +1079,7 @@ mod tests {
         let (outer, _) = crate::engine::compile_query("(identifier) @finding", true).unwrap();
         let mut matches = cursor.matches(&outer, tree.root_node(), text.as_bytes());
         let found = matches.next().unwrap();
-        let mut evaluator = Evaluator::new(16_384);
+        let mut evaluator = Evaluator::new(tree.root_node(), 16_384);
         evaluator.remaining = 0;
         evaluator.stage_remaining = 0;
         assert!(matches!(
@@ -1110,7 +1120,7 @@ mod tests {
             &QueryCompiler::default(),
         );
         assert!(errors.is_empty());
-        let mut evaluator = Evaluator::new(16_384);
+        let mut evaluator = Evaluator::new(tree.root_node(), 16_384);
         let mut matches = cursor.matches(&outer, tree.root_node(), text.as_bytes());
         let first = matches.next().unwrap();
         assert!(
@@ -1151,7 +1161,7 @@ mod tests {
             &QueryCompiler::default(),
         );
         assert!(errors.is_empty());
-        let mut evaluator = Evaluator::new(16_384);
+        let mut evaluator = Evaluator::new(tree.root_node(), 16_384);
         let mut matches = cursor.matches(&outer, tree.root_node(), text.as_bytes());
         let first = matches.next().unwrap();
         assert!(
@@ -1176,7 +1186,7 @@ mod tests {
                 .unwrap_err()
                 .contains("stage step limit exceeded")
         );
-        let mut exhausted = Evaluator::new(16_384);
+        let mut exhausted = Evaluator::new(tree.root_node(), 16_384);
         exhausted.remaining = 0;
         assert!(
             exhausted
