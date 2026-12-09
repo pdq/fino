@@ -1,7 +1,7 @@
 //! Resolve static Elixir aliases visible at a source location.
 use crate::Result;
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
 // File-local results keyed by enclosing module and proposed target. Lexical
@@ -34,12 +34,12 @@ fn resolve_from<'a>(
 ) -> Result<Cow<'a, str>> {
     loop {
         account(name.len())?;
-        if let Some(absolute) = name.strip_prefix("Elixir.") {
-            name = absolute;
+        let (first, suffix) = name.split_once('.').unwrap_or((name, ""));
+        if first.trim() == "Elixir" && !suffix.is_empty() {
+            name = suffix;
             break;
         }
-        let (first, suffix) = name.split_once('.').unwrap_or((name, ""));
-        let Some(declaration) = lookup(position, text, first, account)? else {
+        let Some(declaration) = lookup(position, text, first.trim(), account)? else {
             break;
         };
         if !suffix.is_empty() {
@@ -54,12 +54,12 @@ fn resolve_from<'a>(
         position = declaration.node;
     }
     if suffixes.is_empty() {
-        return Ok(Cow::Borrowed(name));
+        return Ok(normalize_alias(name));
     }
-    let mut resolved = name.to_owned();
+    let mut resolved = normalize_alias(name).into_owned();
     for suffix in suffixes.into_iter().rev() {
         resolved.push('.');
-        resolved.push_str(suffix);
+        resolved.push_str(&normalize_alias(suffix));
     }
     Ok(Cow::Owned(resolved))
 }
@@ -85,6 +85,14 @@ fn alias_name<'a>(node: Node, text: &'a [u8]) -> Option<&'a str> {
         return None;
     }
     node.utf8_text(text).ok()
+}
+
+fn normalize_alias(name: &str) -> Cow<'_, str> {
+    if name.contains(char::is_whitespace) {
+        Cow::Owned(name.split_whitespace().collect())
+    } else {
+        Cow::Borrowed(name)
+    }
 }
 
 fn lookup<'tree, 'text>(
@@ -142,11 +150,7 @@ fn declaration<'tree, 'text>(
         return Ok(None);
     }
     account(node.byte_range().len())?;
-    let mut cursor = node.walk();
-    let Some(args) = node
-        .named_children(&mut cursor)
-        .find(|n| n.kind() == "arguments")
-    else {
+    let Some(args) = alias_arguments(node) else {
         return Ok(None);
     };
     let mut cursor = args.walk();
@@ -159,8 +163,10 @@ fn declaration<'tree, 'text>(
     if let Some(target) = alias_name(argument, text) {
         let short = children
             .next()
-            .and_then(|options| explicit_name(options, text))
-            .unwrap_or_else(|| target.rsplit('.').next().unwrap_or(target));
+            .and_then(|options| explicit_binding(options, text))
+            .and_then(|binding| alias_name(binding, text))
+            .unwrap_or_else(|| target.rsplit('.').next().unwrap_or(target))
+            .trim();
         return Ok((first == short).then_some(Declaration {
             node,
             target,
@@ -176,7 +182,7 @@ fn declaration<'tree, 'text>(
         let member = members
             .named_children(&mut cursor)
             .filter_map(|item| alias_name(item, text))
-            .filter(|name| name.rsplit('.').next() == Some(first))
+            .filter(|name| name.rsplit('.').next().map(str::trim) == Some(first))
             .last()?;
         Some(Declaration {
             node,
@@ -187,7 +193,12 @@ fn declaration<'tree, 'text>(
     Ok(grouped())
 }
 
-fn explicit_name<'a>(options: Node, text: &'a [u8]) -> Option<&'a str> {
+fn alias_arguments(node: Node) -> Option<Node> {
+    node.named_children(&mut node.walk())
+        .find(|child| child.kind() == "arguments")
+}
+
+fn explicit_binding<'tree>(options: Node<'tree>, text: &[u8]) -> Option<Node<'tree>> {
     let options = match options.kind() {
         "keywords" => options,
         "list" => options
@@ -201,7 +212,8 @@ fn explicit_name<'a>(options: Node, text: &'a [u8]) -> Option<&'a str> {
         if crate::literal::value(key, text, true)?.as_ref() != "as" {
             return None;
         }
-        alias_name(pair.child_by_field_name("value")?, text)
+        pair.child_by_field_name("value")
+            .filter(|node| node.kind() == "alias")
     })
 }
 
@@ -214,6 +226,7 @@ pub(crate) fn can_shorten(
     let Some(name) = alias_name(node, text) else {
         return Ok(false);
     };
+    let name = normalize_alias(name);
     let Some((_, short)) = name.rsplit_once('.') else {
         return Ok(false);
     };
@@ -230,7 +243,7 @@ pub(crate) fn can_shorten(
     let Some(scope) = scope else {
         return Ok(false);
     };
-    let bare = name.strip_prefix("Elixir.").unwrap_or(name);
+    let bare = name.strip_prefix("Elixir.").unwrap_or(&name);
     let Some(resolved) = resolve(node, text, &mut account)? else {
         return Ok(false);
     };
@@ -259,23 +272,31 @@ fn collision_free(
         return Ok(false);
     }
     let mut stack = vec![scope];
+    let mut bindings = HashSet::new();
     while let Some(item) = stack.pop() {
         account(1)?;
-        if item != scope && call_name(item, text) == Some("defmodule") {
+        if bindings.remove(&item.id()) {
+            continue;
+        }
+        let form = call_name(item, text);
+        if item != scope && form == Some("defmodule") {
             let nested_name = item
                 .named_children(&mut item.walk())
                 .find(|child| child.kind() == "arguments")
                 .and_then(|args| args.named_children(&mut args.walk()).next())
                 .and_then(|alias| alias_name(alias, text));
-            if nested_name.is_some_and(|nested| nested.split('.').next() == Some(short)) {
+            if nested_name
+                .is_some_and(|nested| nested.split('.').next().map(str::trim) == Some(short))
+            {
                 return Ok(false);
             }
             continue;
         }
         if let Some(access) = alias_name(item, text) {
+            let access = normalize_alias(access);
             if let Some((_, leaf)) = access.rsplit_once('.')
                 && leaf == short
-                && access.strip_prefix("Elixir.").unwrap_or(access) != bare
+                && access.strip_prefix("Elixir.").unwrap_or(&access) != bare
             {
                 return Ok(false);
             }
@@ -290,7 +311,17 @@ fn collision_free(
         {
             return Ok(false);
         }
-        if call_name(item, text) != Some("quote") {
+        if form == Some("alias")
+            && let Some(args) = alias_arguments(item)
+            && let Some(options) = args
+                .named_children(&mut args.walk())
+                .filter(|node| node.kind() != "comment")
+                .nth(1)
+            && let Some(binding) = explicit_binding(options, text)
+        {
+            bindings.insert(binding.id());
+        }
+        if form != Some("quote") {
             let mut cursor = item.walk();
             stack.extend(item.named_children(&mut cursor));
         }

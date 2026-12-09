@@ -946,12 +946,15 @@ Tool.new([])
 alias Library.Tool, [as: Builder]
 Builder.new([])
 Tool.new([])
+alias Library . Tool, [as: Spaced]
+Spaced.new([])
+Elixir . Library . Tool.new([])
 "#;
     for engine in [&strict, &fast] {
         let hits = lint(engine, "a.ex", source).unwrap();
         assert_eq!(
             hits.iter().map(|hit| hit.line).collect::<Vec<_>>(),
-            [5, 10, 15, 16, 18, 22]
+            [5, 10, 15, 16, 18, 22, 25, 26]
         );
     }
 }
@@ -1039,6 +1042,18 @@ end
     for engine in [&strict, &fast] {
         let hits = lint(engine, "a.ex", source).unwrap();
         assert_eq!(hits.iter().map(|hit| hit.line).collect::<Vec<_>>(), [3]);
+        let existing = r#"
+defmodule Existing do
+  alias App . Service . Client, [as: Client]
+  def run, do: App.Service.Client.get()
+end
+defmodule TargetReference do
+  alias Client.Worker, as: Worker
+  def run, do: App.Service.Client.get()
+end
+"#;
+        let hits = lint(engine, "a.ex", existing).unwrap();
+        assert_eq!(hits.iter().map(|hit| hit.line).collect::<Vec<_>>(), [4]);
         let wide = format!(
             "defmodule Wide do\n  def run do\n{}  end\nend\n",
             "    App.Service.Client.get()\n".repeat(2_000)
