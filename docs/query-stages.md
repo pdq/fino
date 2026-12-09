@@ -33,9 +33,15 @@ expect = [1]
 
 Each branch requires its own `query` and can have `stages`, `conditions` and
 `comparisons`. Bindings cannot cross branches. Branches are alternatives: all
-successful branches contribute findings, with identical source ranges reported
-once. Different ranges on the same line remain separate findings. Branch order
+successful branches contribute findings, with identical ranges and messages
+reported once. Different ranges on the same line remain separate. Branch order
 does not select the first successful branch.
+
+An optional branch `message` overrides the rule message. Findings at the same
+range with different messages remain separate. In `[branches.suppressions]`,
+map a configured suppression dialect to aliases for that branch only. These
+waivers apply before deduplication and rule limits. Rule-level and native
+suppressions still apply to every branch.
 
 Do not combine `branches` with a top-level `query`, `regex`, `path_only`, `stages`,
 `conditions` or `comparisons`. Keep shared file/path filters, `skip_lines`,

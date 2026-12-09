@@ -66,9 +66,17 @@ pub(crate) struct Branch {
     /// Start byte of this branch's outer query in the rule's combined query text.
     pub start: usize,
     pub pipeline: crate::query_conditions::Pipeline,
+    pub suppressions: std::collections::BTreeMap<String, Vec<String>>,
+    pub message: Option<String>,
 }
 
 impl Rule {
+    pub(crate) fn message_for(&self, branch: Option<usize>) -> &str {
+        branch
+            .and_then(|index| self.branches[index].message.as_deref())
+            .unwrap_or(&self.message)
+    }
+
     pub(crate) fn branch_at(&self, offset: usize) -> usize {
         self.branches
             .partition_point(|branch| branch.start <= offset)
@@ -337,7 +345,8 @@ fn compile_spec(
         })
     } else if !spec.branches.is_empty() {
         let mut text = String::new();
-        for (index, branch) in spec.branches.iter().enumerate() {
+        use rayon::prelude::*;
+        let compile_branch = |branch: &crate::model::QueryBranch| {
             let mut branch_errors = Vec::new();
             let has_pipeline = !branch.stages.is_empty()
                 || !branch.conditions.is_empty()
@@ -359,9 +368,28 @@ fn compile_spec(
                 Ok(_) => {}
                 Err(error) => branch_errors.push(error),
             }
+            if branch
+                .message
+                .as_ref()
+                .is_some_and(|message| message.trim().is_empty())
+            {
+                branch_errors.push("message must not be blank".into());
+            }
+            (pipeline, branch_errors)
+        };
+        let compiled: Vec<_> = if spec.branches.len() >= 4 {
+            spec.branches.par_iter().map(compile_branch).collect()
+        } else {
+            spec.branches.iter().map(compile_branch).collect()
+        };
+        for (index, (branch, (pipeline, branch_errors))) in
+            spec.branches.iter().zip(compiled).enumerate()
+        {
             branches.push(Branch {
                 start: text.len(),
                 pipeline,
+                suppressions: branch.suppressions.clone(),
+                message: branch.message.clone(),
             });
             text.push_str(&branch.query);
             text.push('\n');
@@ -474,7 +502,12 @@ fn compile_spec(
         crate::query_conditions::Pipeline::default()
     };
     if spec.branches.is_empty() && spec.query.is_some() {
-        branches.push(Branch { start: 0, pipeline });
+        branches.push(Branch {
+            start: 0,
+            pipeline,
+            suppressions: Default::default(),
+            message: None,
+        });
     }
     let if_path = spec.if_path.as_ref().and_then(|condition| {
         if condition.regex.trim().is_empty() {
@@ -485,8 +518,13 @@ fn compile_spec(
             .map_err(|e| errors.push(format!("if_path.regex: {e}")))
             .ok()
     });
-    if let Some(compat) = &spec.compat {
-        for (dialect, aliases) in &compat.suppressions {
+    for suppressions in spec
+        .compat
+        .iter()
+        .map(|compat| &compat.suppressions)
+        .chain(spec.branches.iter().map(|branch| &branch.suppressions))
+    {
+        for (dialect, aliases) in suppressions {
             if !valid_id(dialect)
                 || aliases.is_empty()
                 || aliases
@@ -620,7 +658,11 @@ impl Engine {
             .collect();
         for (rule, mut found) in compiled {
             if let Some(rule) = rule {
-                for dialect in rule.suppressions.keys() {
+                for dialect in rule.suppressions.keys().chain(
+                    rule.branches
+                        .iter()
+                        .flat_map(|branch| branch.suppressions.keys()),
+                ) {
                     if !dialect_ids.contains(dialect.as_str()) {
                         found
                             .errors
