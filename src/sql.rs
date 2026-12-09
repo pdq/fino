@@ -32,15 +32,24 @@ impl Token<'_> {
 
 struct Tokens<'a>(&'a str);
 
+fn sql_space(c: char) -> bool {
+    c.is_ascii_whitespace() || c == '\x0b'
+}
+
+fn identifier_start(c: char) -> bool {
+    c == '_' || c.is_ascii_alphabetic() || !c.is_ascii()
+}
+
+fn identifier_continue(c: char) -> bool {
+    identifier_start(c) || c.is_ascii_digit()
+}
+
 impl<'a> Tokens<'a> {
     fn string(&mut self, backslash_escapes: bool) -> Option<Token<'a>> {
         loop {
             self.quoted(b'\'', backslash_escapes)?;
             let mut rest = self.0;
-            while let Some(comment) = rest
-                .trim_start_matches(|c: char| c.is_ascii_whitespace())
-                .strip_prefix("--")
-            {
+            while let Some(comment) = rest.trim_start_matches(sql_space).strip_prefix("--") {
                 rest = comment
                     .find(['\r', '\n'])
                     .map_or("", |newline| &comment[newline..]);
@@ -48,7 +57,7 @@ impl<'a> Tokens<'a> {
                     break;
                 }
             }
-            let continuation = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
+            let continuation = rest.trim_start_matches(sql_space);
             let separator = &self.0[..self.0.len() - continuation.len()];
             if !separator.contains(['\r', '\n']) || !continuation.starts_with('\'') {
                 return Some(Token::Value);
@@ -108,7 +117,7 @@ impl<'a> Iterator for Tokens<'a> {
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
-            self.0 = self.0.trim_start_matches(|c: char| c.is_ascii_whitespace());
+            self.0 = self.0.trim_start_matches(sql_space);
             if self.0.starts_with("--") {
                 self.0 = self.0.split_once(['\r', '\n']).map_or("", |(_, rest)| rest);
             } else if self.0.starts_with("/*") {
@@ -129,29 +138,26 @@ impl<'a> Iterator for Tokens<'a> {
             return self.string(true);
         }
         if let Some(after_dollar) = self.0.strip_prefix('$')
-            && let Some(tag_end) = after_dollar.find(|c: char| c != '_' && !c.is_alphanumeric())
+            && let Some(tag_end) = after_dollar.find(|c| !identifier_continue(c))
             && after_dollar.as_bytes()[tag_end] == b'$'
+            && (tag_end == 0 || after_dollar.starts_with(identifier_start))
         {
             let delimiter = &self.0[..tag_end + 2];
             let body = &self.0[tag_end + 2..];
             self.0 = body.split_once(delimiter).map_or("", |(_, rest)| rest);
             return Some(Token::Value);
         }
-        if first == '_' || first.is_ascii_alphanumeric() || !first.is_ascii() {
+        if identifier_start(first) {
             let end = self
                 .0
-                .find(|c: char| c.is_ascii() && c != '_' && c != '$' && !c.is_ascii_alphanumeric())
+                .find(|c| c != '$' && !identifier_continue(c))
                 .unwrap_or(self.0.len());
             let word = &self.0[..end];
             self.0 = &self.0[end..];
             return Some(Token::Word(word));
         }
         self.0 = &self.0[first.len_utf8()..];
-        Some(if first.is_ascii() {
-            Token::Symbol(first as u8)
-        } else {
-            Token::Value
-        })
+        Some(Token::Symbol(first as u8))
     }
 }
 
@@ -202,12 +208,26 @@ pub(crate) fn creates_table_without_column(sql: &str, required: &str) -> bool {
             let mut brackets = 0usize;
             let mut column_start = true;
             let mut present = false;
-            for token in tokens.by_ref() {
+            while let Some(token) = tokens.next() {
                 if matches!(token, Token::Symbol(b')')) && depth == 0 {
                     break;
                 }
-                if column_start {
-                    present |= token.column(required);
+                if column_start && token.column(required) {
+                    let table_item = [
+                        "CONSTRAINT",
+                        "CHECK",
+                        "UNIQUE",
+                        "PRIMARY",
+                        "FOREIGN",
+                        "LIKE",
+                    ]
+                    .iter()
+                    .any(|keyword| token.keyword(keyword))
+                        || (token.keyword("EXCLUDE")
+                            && tokens.peek().is_some_and(|next| {
+                                next.keyword("USING") || matches!(next, Token::Symbol(b'('))
+                            }));
+                    present |= !table_item;
                 }
                 column_start = matches!(token, Token::Symbol(b',')) && depth == 0 && brackets == 0;
                 match token {
@@ -234,6 +254,32 @@ pub(crate) fn creates_table_without_column(sql: &str, required: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::creates_table_without_column as missing;
+
+    #[test]
+    fn recognizes_sql_whitespace_and_unicode_dollar_tags() {
+        assert!(missing("CREATE\x0bTABLE x (id uuid)", "tenant_id"));
+        let sql =
+            "SELECT $💝$; CREATE TABLE fake (id int);$💝$; CREATE TABLE real (tenant_id uuid);";
+        assert!(!missing(sql, "tenant_id"));
+        assert!(missing(sql, "id"));
+    }
+
+    #[test]
+    fn distinguishes_table_constraints_from_columns_with_the_same_name() {
+        assert!(missing(
+            "CREATE TABLE x (id int, CONSTRAINT c UNIQUE(id))",
+            "constraint"
+        ));
+        assert!(!missing(
+            r#"CREATE TABLE x ("constraint" int)"#,
+            "constraint"
+        ));
+        assert!(missing(
+            "CREATE TABLE x (id int, EXCLUDE USING gist (id WITH =))",
+            "exclude"
+        ));
+        assert!(!missing("CREATE TABLE x (exclude int)", "exclude"));
+    }
 
     #[test]
     fn folds_bare_columns_and_compares_full_identifiers() {
