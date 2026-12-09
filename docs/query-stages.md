@@ -116,6 +116,11 @@ unwrap_singleton = ["block"]
 expect = "exists"
 ```
 
+`relation = "ancestors"` starts at the capture's parent and tests each
+ancestor's root. `min_matches` counts matching ancestors, skipping intervening
+nodes that do not match. An optional `stop_at` query ends the walk before the
+first ancestor it matches, even if that ancestor also matches `query`.
+
 For each child, `unwrap_singleton` uses the same repeated singleton-wrapper
 normalization as stages. `ignore_children` controls which named children are
 ignored during unwrapping and defaults to `["comment"]`. The query still

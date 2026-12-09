@@ -28,6 +28,10 @@ enum ConditionScope {
         unwrap: Vec<u16>,
         ignore: Vec<u16>,
     },
+    Ancestors {
+        min_matches: usize,
+        stop_at: Option<Arc<Query>>,
+    },
 }
 
 struct Stage {
@@ -202,14 +206,24 @@ pub(crate) fn compile(
                 return Err("min_matches: must be positive".into());
             }
             if spec.relation != QueryRelation::Children
-                && (spec.min_matches != 1
-                    || !spec.unwrap_singleton.is_empty()
+                && (!spec.unwrap_singleton.is_empty()
                     || spec
                         .ignore_children
                         .as_deref()
                         .is_some_and(|ignore| ignore != ["comment"]))
             {
                 return Err("child-only options require relation = \"children\"".into());
+            }
+            if spec.min_matches != 1
+                && !matches!(
+                    spec.relation,
+                    QueryRelation::Children | QueryRelation::Ancestors
+                )
+            {
+                return Err("min_matches requires relation = \"children\" or \"ancestors\"".into());
+            }
+            if spec.stop_at.is_some() && spec.relation != QueryRelation::Ancestors {
+                return Err("stop_at requires relation = \"ancestors\"".into());
             }
             let scope = match spec.relation {
                 QueryRelation::DescendantOrSelf => ConditionScope::DescendantOrSelf,
@@ -223,6 +237,15 @@ pub(crate) fn compile(
                             .unwrap_or(&["comment".into()]),
                         "ignore_children",
                     )?,
+                },
+                QueryRelation::Ancestors => ConditionScope::Ancestors {
+                    min_matches: spec.min_matches,
+                    stop_at: spec
+                        .stop_at
+                        .as_deref()
+                        .map(|text| rooted_query_with(text, compiler))
+                        .transpose()
+                        .map_err(|error| format!("stop_at: {error}"))?,
                 },
             };
             Ok(CompiledCondition {
@@ -495,6 +518,7 @@ pub(crate) struct Evaluator<'tree> {
     cursor: Option<QueryCursor>,
     match_limit: u32,
     cache: HashMap<(usize, usize), bool>,
+    ancestor_roots: HashMap<(usize, usize), bool>,
     wrappers: HashMap<(usize, usize), Node<'tree>>,
     stages: HashMap<(usize, usize), Option<Vec<Node<'tree>>>>,
     remaining: usize,
@@ -508,6 +532,7 @@ impl<'tree> Evaluator<'tree> {
             cursor: None,
             match_limit,
             cache: HashMap::new(),
+            ancestor_roots: HashMap::new(),
             wrappers: HashMap::new(),
             stages: HashMap::new(),
             remaining: MAX_SCOPE_NODES,
@@ -582,6 +607,16 @@ impl<'tree> Evaluator<'tree> {
         root_only: bool,
     ) -> Result<bool> {
         self.charge(node.descendant_count())?;
+        self.search_condition(query, node, text, root_only)
+    }
+
+    fn search_condition(
+        &mut self,
+        query: &Query,
+        node: Node<'tree>,
+        text: &[u8],
+        root_only: bool,
+    ) -> Result<bool> {
         self.prepare_cursor();
         let mut witness = false;
         Search {
@@ -599,6 +634,16 @@ impl<'tree> Evaluator<'tree> {
             },
         )
         .map_err(|error| format!("capture condition {error}"))?;
+        Ok(witness)
+    }
+
+    fn ancestor_matches(&mut self, query: &Query, node: Node<'tree>, text: &[u8]) -> Result<bool> {
+        let key = (std::ptr::from_ref(query) as usize, node.id());
+        if let Some(&witness) = self.ancestor_roots.get(&key) {
+            return Ok(witness);
+        }
+        let witness = self.search_condition(query, node, text, true)?;
+        self.ancestor_roots.insert(key, witness);
         Ok(witness)
     }
 
@@ -836,6 +881,29 @@ impl<'tree> Evaluator<'tree> {
                         }
                         count >= *min_matches
                     }
+                    ConditionScope::Ancestors {
+                        min_matches,
+                        stop_at,
+                    } => {
+                        let mut count = 0;
+                        let mut ancestor = node.parent();
+                        while let Some(parent) = ancestor {
+                            self.charge(1)?;
+                            if let Some(boundary) = stop_at
+                                && self.ancestor_matches(boundary, parent, text)?
+                            {
+                                break;
+                            }
+                            if self.ancestor_matches(&condition.query, parent, text)? {
+                                count += 1;
+                                if count >= *min_matches {
+                                    break;
+                                }
+                            }
+                            ancestor = parent.parent();
+                        }
+                        count >= *min_matches
+                    }
                     ConditionScope::Root => {
                         self.condition_search(&condition.query, node, text, true)?
                     }
@@ -1028,6 +1096,7 @@ mod tests {
             relation: QueryRelation::DescendantOrSelf,
             expect: QueryExpectation::Exists,
             min_matches: 1,
+            stop_at: None,
             unwrap_singleton: vec![],
             ignore_children: None,
         }];

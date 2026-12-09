@@ -911,6 +911,36 @@ expect = "exists"
 }
 
 #[test]
+fn counts_matching_ancestors_up_to_a_scope_boundary() {
+    let rule = r#"
+id = "nested"
+message = "Too many enclosing calls."
+query = '((identifier) @finding (#eq? @finding "leaf"))'
+
+[[conditions]]
+capture = "finding"
+relation = "ancestors"
+min_matches = 2
+query = '''
+((call target: (identifier) @_name) (#eq? @_name "wrap"))
+((call target: (identifier) @_name) (#eq? @_name "wrap"))
+'''
+stop_at = '((call target: (identifier) @_name) (#eq? @_name "boundary"))'
+expect = "exists"
+"#;
+    let (root, strict) = project("", &[rule]);
+    let (fast, problems) = Engine::load_fast(&root.join(".fino/config.toml")).unwrap();
+    assert!(problems.iter().all(|p| p.errors.is_empty()), "{problems:?}");
+    let source = "wrap([wrap(leaf)])\nwrap(boundary(wrap(leaf)))\nwrap(leaf)\n";
+    for engine in [&strict, &fast] {
+        let findings = lint(engine, "a.ex", source).unwrap();
+        assert_eq!(findings.iter().map(|hit| hit.line).collect::<Vec<_>>(), [1]);
+        let deep = format!("wrap({}wrap(leaf){})", "[".repeat(64), "]".repeat(64));
+        assert_eq!(lint(engine, "a.ex", &deep).unwrap().len(), 1);
+    }
+}
+
+#[test]
 fn sibling_positions_ignore_comments_but_not_real_arguments() {
     let rules = [
         "id = 'first'\nmessage = 'm'\nquery = '((arguments (identifier) @finding) (#preceding-count-eq? @finding 0))'\n",
@@ -1519,7 +1549,15 @@ fn capture_conditions_validate_both_loading_paths() {
         ),
         (
             "capture = '_scope'\nquery = '(identifier)'\nexpect = 'exists'\nmin_matches = 2",
-            "child-only",
+            "min_matches requires relation",
+        ),
+        (
+            "capture = '_scope'\nquery = '(identifier)'\nexpect = 'exists'\nstop_at = '(call)'",
+            "stop_at requires relation",
+        ),
+        (
+            "capture = '_scope'\nquery = '(identifier)'\nexpect = 'exists'\nrelation = 'ancestors'\nstop_at = '(nonexistent_kind)'",
+            "stop_at:",
         ),
         (
             "capture = '_scope'\nquery = '(identifier)'\nexpect = 'exists'\nunwrap_singleton = ['block']",

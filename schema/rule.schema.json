@@ -541,7 +541,7 @@
           }
         },
         "min_matches": {
-          "description": "Minimum matching direct children; only meaningful for the children relation.",
+          "description": "Minimum matching nodes for the children and ancestors relations.",
           "type": "integer",
           "format": "uint",
           "default": 1,
@@ -552,13 +552,20 @@
           "type": "string"
         },
         "relation": {
-          "description": "Search the capture and its descendants (default), its root only, or each immediate named child.",
+          "description": "Search the capture's subtree (default), its root, its children, or its ancestors.",
           "allOf": [
             {
               "$ref": "#/definitions/QueryRelation"
             }
           ],
           "default": "descendant-or-self"
+        },
+        "stop_at": {
+          "description": "Stop before an ancestor whose root matches this query. Ancestors only.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "unwrap_singleton": {
           "description": "Singleton wrapper kinds to remove from each child root.",
@@ -588,7 +595,8 @@
       "enum": [
         "descendant-or-self",
         "root",
-        "children"
+        "children",
+        "ancestors"
       ]
     },
     "QueryStage": {
