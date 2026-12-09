@@ -991,7 +991,7 @@ pub(crate) fn source(
         tree: &tree,
         regions: None,
         masked: HashMap::new(),
-        conditions: crate::query_conditions::Evaluator::new(cursor.match_limit()),
+        conditions: crate::query_conditions::Evaluator::new(tree.root_node(), cursor.match_limit()),
         pattern_work: crate::pattern::Work::default(),
         siblings: SiblingPositions::default(),
         predicate_work: PredicateBudget::default(),
