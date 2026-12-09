@@ -16,6 +16,7 @@ impl Token<'_> {
     fn column(self, expected: &str) -> bool {
         match self {
             Self::Word(word) => word.eq_ignore_ascii_case(expected),
+            Self::Quoted(name) if name.contains("\"\"") => name.replace("\"\"", "\"") == expected,
             Self::Quoted(name) => name == expected,
             _ => false,
         }
@@ -82,7 +83,7 @@ impl<'a> Iterator for Tokens<'a> {
         loop {
             self.0 = self.0.trim_start();
             if self.0.starts_with("--") {
-                self.0 = self.0.split_once('\n').map_or("", |(_, rest)| rest);
+                self.0 = self.0.split_once(['\r', '\n']).map_or("", |(_, rest)| rest);
             } else if self.0.starts_with("/*") {
                 self.block_comment();
             } else {
@@ -171,6 +172,7 @@ pub(crate) fn creates_table_without_column(sql: &str, required: &str) -> bool {
                 return true;
             }
             let mut depth = 0usize;
+            let mut brackets = 0usize;
             let mut column_start = true;
             let mut present = false;
             for token in tokens.by_ref() {
@@ -180,10 +182,12 @@ pub(crate) fn creates_table_without_column(sql: &str, required: &str) -> bool {
                 if column_start {
                     present |= token.column(required);
                 }
-                column_start = matches!(token, Token::Symbol(b',')) && depth == 0;
+                column_start = matches!(token, Token::Symbol(b',')) && depth == 0 && brackets == 0;
                 match token {
                     Token::Symbol(b'(') => depth += 1,
                     Token::Symbol(b')') => depth -= 1,
+                    Token::Symbol(b'[') => brackets += 1,
+                    Token::Symbol(b']') => brackets = brackets.saturating_sub(1),
                     _ => {}
                 }
             }
@@ -203,6 +207,23 @@ pub(crate) fn creates_table_without_column(sql: &str, required: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::creates_table_without_column as missing;
+
+    #[test]
+    fn distinguishes_quoted_names_and_column_boundaries() {
+        assert!(!missing(
+            r#"CREATE TABLE x ("tenant""id" uuid)"#,
+            "tenant\"id"
+        ));
+        assert!(missing("-- note\rCREATE TABLE x (id uuid)", "tenant_id"));
+        assert!(missing(
+            "CREATE TABLE x (ids uuid[] DEFAULT ARRAY[NULL, tenant_id()])",
+            "tenant_id"
+        ));
+        assert!(!missing(
+            "CREATE TABLE x (ids uuid[] DEFAULT ARRAY[NULL, f()], tenant_id uuid)",
+            "tenant_id"
+        ));
+    }
 
     #[test]
     fn checks_each_create_table_without_counting_comments_values_or_constraints() {

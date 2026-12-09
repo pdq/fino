@@ -184,10 +184,17 @@ fn static_sql<'a>(node: Node, source: &'a [u8]) -> Option<Cow<'a, str>> {
         return None;
     }
     let start = node.child_by_field_name("quoted_start")?.end_byte();
-    let end = node.child_by_field_name("quoted_end")?.start_byte();
+    let closing = node.child_by_field_name("quoted_end")?;
+    let end = closing.start_byte();
     let text = std::str::from_utf8(source.get(start..end)?).ok()?;
     if raw {
-        Some(Cow::Borrowed(text))
+        let delimiter = closing.utf8_text(source).ok()?;
+        let escaped = format!("\\{delimiter}");
+        if text.contains(&escaped) {
+            Some(Cow::Owned(text.replace(&escaped, delimiter)))
+        } else {
+            Some(Cow::Borrowed(text))
+        }
     } else {
         decode(text)
     }

@@ -933,6 +933,7 @@ CREATE TABLE has_id (tenant_id uuid);
 CREATE TABLE needs_id (id uuid);
 """)
 execute(~s|CREATE TABLE has_id ("tenant_id" uuid)|)
+execute(~S"CREATE TABLE has_id (\"tenant_id\" uuid)")
 execute("CREATE TABLE #{name} (id uuid)")
 execute(sql)
 "#;
