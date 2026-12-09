@@ -3,7 +3,13 @@ use std::borrow::Cow;
 use tree_sitter::Node;
 use unicode_normalization::UnicodeNormalization;
 
-pub(crate) const PREDICATES: [&str; 4] = ["name-eq?", "name-any-of?", "atom-eq?", "atom-any-of?"];
+pub(crate) const PREDICATES: [&str; 5] = [
+    "name-eq?",
+    "name-any-of?",
+    "atom-eq?",
+    "atom-any-of?",
+    "sql-create-table-missing-column?",
+];
 
 /// Names are identifiers or quoted remote-call names. Atoms are a distinct
 /// category: a string containing "false" must not be treated as the atom false.
@@ -139,12 +145,52 @@ fn matches(
     source: &[u8],
     expected: &[tree_sitter::QueryPredicateArg],
 ) -> bool {
+    if operator == "sql-create-table-missing-column?" {
+        let [tree_sitter::QueryPredicateArg::String(column)] = expected else {
+            return false;
+        };
+        return static_sql(node, source)
+            .is_some_and(|sql| crate::sql::creates_table_without_column(&sql, column));
+    }
     let Some(value) = value(node, source, operator.starts_with("atom-")) else {
         return false;
     };
     expected.iter().any(|arg| {
         matches!(arg, tree_sitter::QueryPredicateArg::String(text) if text.as_ref() == value.as_ref())
     })
+}
+
+fn static_sql<'a>(node: Node, source: &'a [u8]) -> Option<Cow<'a, str>> {
+    let raw = match node.kind() {
+        "string" => false,
+        "sigil" => {
+            let mut cursor = node.walk();
+            let name = node
+                .named_children(&mut cursor)
+                .find(|n| n.kind() == "sigil_name")?;
+            match source.get(name.byte_range())? {
+                b"s" => false,
+                b"S" => true,
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    let mut cursor = node.walk();
+    if node
+        .named_children(&mut cursor)
+        .any(|child| matches!(child.kind(), "interpolation" | "sigil_modifiers"))
+    {
+        return None;
+    }
+    let start = node.child_by_field_name("quoted_start")?.end_byte();
+    let end = node.child_by_field_name("quoted_end")?.start_byte();
+    let text = std::str::from_utf8(source.get(start..end)?).ok()?;
+    if raw {
+        Some(Cow::Borrowed(text))
+    } else {
+        decode(text)
+    }
 }
 
 /// Shared predicate semantics. Scoped queries supply bounded accounting; the

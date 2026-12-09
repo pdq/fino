@@ -84,7 +84,8 @@ fn compile(text: &str) -> Result<Query> {
                     "unsupported predicate #{}; use #eq?, #match?, #any-of?, their not- forms, \
                       #name-eq?/#name-any-of?, #atom-eq?/#atom-any-of?, \
                        #count-eq?/#count-gt?/#count-lt?, #line-span-gt?, \
-                       #list-items-gt?, or #preceding-count-eq?/#following-count-eq? @capture N",
+                       #list-items-gt?, #preceding-count-eq?/#following-count-eq?, \
+                       or #sql-create-table-missing-column?",
                     predicate.operator
                 ));
             }

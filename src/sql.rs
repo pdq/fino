@@ -1,0 +1,239 @@
+//! Inspect static PostgreSQL CREATE TABLE statements without executing SQL.
+
+#[derive(Clone, Copy)]
+enum Token<'a> {
+    Word(&'a str),
+    Quoted(&'a str),
+    Symbol(u8),
+    Value,
+}
+
+impl Token<'_> {
+    fn keyword(self, expected: &str) -> bool {
+        matches!(self, Self::Word(word) if word.eq_ignore_ascii_case(expected))
+    }
+
+    fn column(self, expected: &str) -> bool {
+        match self {
+            Self::Word(word) => word.eq_ignore_ascii_case(expected),
+            Self::Quoted(name) => name == expected,
+            _ => false,
+        }
+    }
+
+    fn name(self) -> bool {
+        matches!(self, Self::Word(_) | Self::Quoted(_))
+    }
+}
+
+struct Tokens<'a>(&'a str);
+
+impl<'a> Tokens<'a> {
+    fn quoted(&mut self, delimiter: u8, backslash_escapes: bool) -> Option<&'a str> {
+        let bytes = self.0.as_bytes();
+        let mut end = 1;
+        while end < bytes.len() {
+            if bytes[end] == delimiter {
+                if bytes.get(end + 1) != Some(&delimiter) {
+                    let content = &self.0[1..end];
+                    self.0 = &self.0[end + 1..];
+                    return Some(content);
+                }
+                end += 2;
+            } else if backslash_escapes && bytes[end] == b'\\' {
+                end += 2;
+            } else {
+                end += 1;
+            }
+        }
+        self.0 = "";
+        None
+    }
+
+    fn block_comment(&mut self) {
+        let mut depth = 1usize;
+        let mut end = 2;
+        let bytes = self.0.as_bytes();
+        while end + 1 < bytes.len() {
+            match &bytes[end..end + 2] {
+                b"/*" => {
+                    depth += 1;
+                    end += 2;
+                }
+                b"*/" => {
+                    depth -= 1;
+                    end += 2;
+                    if depth == 0 {
+                        self.0 = &self.0[end..];
+                        return;
+                    }
+                }
+                _ => end += 1,
+            }
+        }
+        self.0 = "";
+    }
+}
+
+impl<'a> Iterator for Tokens<'a> {
+    type Item = Token<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            self.0 = self.0.trim_start();
+            if self.0.starts_with("--") {
+                self.0 = self.0.split_once('\n').map_or("", |(_, rest)| rest);
+            } else if self.0.starts_with("/*") {
+                self.block_comment();
+            } else {
+                break;
+            }
+        }
+        let first = self.0.chars().next()?;
+        if first == '"' {
+            return self.quoted(b'"', false).map(Token::Quoted);
+        }
+        if first == '\'' {
+            return self.quoted(b'\'', false).map(|_| Token::Value);
+        }
+        if self.0.starts_with("E'") || self.0.starts_with("e'") {
+            self.0 = &self.0[1..];
+            return self.quoted(b'\'', true).map(|_| Token::Value);
+        }
+        if let Some(after_dollar) = self.0.strip_prefix('$')
+            && let Some(tag_end) = after_dollar.find(|c: char| c != '_' && !c.is_alphanumeric())
+            && after_dollar.as_bytes()[tag_end] == b'$'
+        {
+            let delimiter = &self.0[..tag_end + 2];
+            let body = &self.0[tag_end + 2..];
+            self.0 = body.split_once(delimiter).map_or("", |(_, rest)| rest);
+            return Some(Token::Value);
+        }
+        if first == '_' || first.is_alphanumeric() {
+            let end = self
+                .0
+                .find(|c: char| c != '_' && c != '$' && !c.is_alphanumeric())
+                .unwrap_or(self.0.len());
+            let word = &self.0[..end];
+            self.0 = &self.0[end..];
+            return Some(Token::Word(word));
+        }
+        self.0 = &self.0[first.len_utf8()..];
+        Some(if first.is_ascii() {
+            Token::Symbol(first as u8)
+        } else {
+            Token::Value
+        })
+    }
+}
+
+fn table_columns<'a>(
+    first: Token<'a>,
+    tokens: &mut std::iter::Peekable<Tokens<'a>>,
+) -> Option<bool> {
+    if !first.keyword("CREATE") {
+        return None;
+    }
+    while tokens.peek().is_some_and(|token| {
+        ["GLOBAL", "LOCAL", "TEMP", "TEMPORARY", "UNLOGGED"]
+            .iter()
+            .any(|modifier| token.keyword(modifier))
+    }) {
+        tokens.next();
+    }
+    tokens.next_if(|token| token.keyword("TABLE"))?;
+    if tokens.next_if(|token| token.keyword("IF")).is_some() {
+        tokens.next_if(|token| token.keyword("NOT"))?;
+        tokens.next_if(|token| token.keyword("EXISTS"))?;
+    }
+    tokens.next_if(|token| token.name())?;
+    while tokens
+        .next_if(|token| matches!(token, Token::Symbol(b'.')))
+        .is_some()
+    {
+        tokens.next_if(|token| token.name())?;
+    }
+    Some(
+        tokens
+            .next_if(|token| matches!(token, Token::Symbol(b'(')))
+            .is_some(),
+    )
+}
+
+pub(crate) fn creates_table_without_column(sql: &str, required: &str) -> bool {
+    let mut tokens = Tokens(sql).peekable();
+    while let Some(first) = tokens.next() {
+        if matches!(first, Token::Symbol(b';')) {
+            continue;
+        }
+        if let Some(column_list) = table_columns(first, &mut tokens) {
+            if !column_list {
+                return true;
+            }
+            let mut depth = 0usize;
+            let mut column_start = true;
+            let mut present = false;
+            for token in tokens.by_ref() {
+                if matches!(token, Token::Symbol(b')')) && depth == 0 {
+                    break;
+                }
+                if column_start {
+                    present |= token.column(required);
+                }
+                column_start = matches!(token, Token::Symbol(b',')) && depth == 0;
+                match token {
+                    Token::Symbol(b'(') => depth += 1,
+                    Token::Symbol(b')') => depth -= 1,
+                    _ => {}
+                }
+            }
+            if !present {
+                return true;
+            }
+        }
+        for token in tokens.by_ref() {
+            if matches!(token, Token::Symbol(b';')) {
+                break;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::creates_table_without_column as missing;
+
+    #[test]
+    fn checks_each_create_table_without_counting_comments_values_or_constraints() {
+        assert!(!missing(
+            "CREATE TABLE x (id int, organization_id text)",
+            "organization_id"
+        ));
+        assert!(!missing("CREATE TABLE x (id int);", "id"));
+        assert!(missing(
+            "CREATE TABLE x (id int); CREATE UNLOGGED TABLE x (name text)",
+            "id"
+        ));
+        assert!(missing(
+            r#"CREATE TABLE "organization_id" (id text, CONSTRAINT organization_id UNIQUE (id));"#,
+            "organization_id"
+        ));
+        assert!(missing(
+            "/* CREATE TABLE x (id int) */ CREATE TABLE x (name text /* , id int */);",
+            "id"
+        ));
+        assert!(missing(
+            "CREATE TABLE x (value text DEFAULT $$, id int;$$)",
+            "id"
+        ));
+        assert!(!missing(
+            "DO $fn$ CREATE TABLE x (name text); $fn$; CREATE TABLE x (id int);",
+            "id"
+        ));
+        assert!(!missing(
+            "CREATE TABLE IF NOT EXISTS schema.x (tenant_id uuid, f numeric(3, 2));",
+            "tenant_id"
+        ));
+    }
+}

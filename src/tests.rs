@@ -911,6 +911,38 @@ expect = "exists"
 }
 
 #[test]
+fn sql_create_table_column_predicate_checks_only_static_sql() {
+    let rule = r#"
+id = "tenant-column"
+message = "Add a tenant column."
+query = '''
+((call target: (identifier) @finding (arguments . (_) @_sql))
+ (#eq? @finding "execute")
+ (#sql-create-table-missing-column? @_sql "tenant_id"))
+'''
+"#;
+    let (root, strict) = project("", &[rule]);
+    let (fast, problems) = Engine::load_fast(&root.join(".fino/config.toml")).unwrap();
+    assert!(problems.iter().all(|p| p.errors.is_empty()), "{problems:?}");
+    let source = r#"
+execute("CREATE TABLE has_id (tenant_id uuid)")
+execute("CREATE TABLE needs_id (id uuid)")
+execute(~S"""
+-- tenant_id is required
+CREATE TABLE has_id (tenant_id uuid);
+CREATE TABLE needs_id (id uuid);
+""")
+execute(~s|CREATE TABLE has_id ("tenant_id" uuid)|)
+execute("CREATE TABLE #{name} (id uuid)")
+execute(sql)
+"#;
+    for engine in [&strict, &fast] {
+        let hits = lint(engine, "a.ex", source).unwrap();
+        assert_eq!(hits.iter().map(|hit| hit.line).collect::<Vec<_>>(), [3, 4]);
+    }
+}
+
+#[test]
 fn sibling_positions_ignore_comments_but_not_real_arguments() {
     let rules = [
         "id = 'first'\nmessage = 'm'\nquery = '((arguments (identifier) @finding) (#preceding-count-eq? @finding 0))'\n",
