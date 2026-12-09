@@ -3,7 +3,15 @@ use std::borrow::Cow;
 use tree_sitter::Node;
 use unicode_normalization::UnicodeNormalization;
 
-pub(crate) const PREDICATES: [&str; 4] = ["name-eq?", "name-any-of?", "atom-eq?", "atom-any-of?"];
+pub(crate) const PREDICATES: [&str; 7] = [
+    "name-eq?",
+    "name-any-of?",
+    "atom-eq?",
+    "atom-any-of?",
+    "alias-eq?",
+    "alias-any-of?",
+    "option-true?",
+];
 
 /// Names are identifiers or quoted remote-call names. Atoms are a distinct
 /// category: a string containing "false" must not be treated as the atom false.
@@ -139,6 +147,12 @@ fn matches(
     source: &[u8],
     expected: &[tree_sitter::QueryPredicateArg],
 ) -> bool {
+    if operator == "option-true?" {
+        let [tree_sitter::QueryPredicateArg::String(key)] = expected else {
+            return false;
+        };
+        return crate::literal_options::contains_true(node, key, source);
+    }
     let Some(value) = value(node, source, operator.starts_with("atom-")) else {
         return false;
     };
@@ -168,12 +182,21 @@ pub(crate) fn predicate(
     for capture in found.captures.iter().filter(|c| c.index == *index) {
         present = true;
         account(capture.node.byte_range().len())?;
-        if !matches(
-            &predicate.operator,
-            capture.node,
-            source,
-            &predicate.args[1..],
-        ) {
+        let matched = if predicate.operator.starts_with("alias-") {
+            crate::aliases::resolve(capture.node, source, &mut account)?.is_some_and(|resolved| {
+                predicate.args[1..].iter().any(|arg| {
+                    matches!(arg, tree_sitter::QueryPredicateArg::String(name) if name.as_ref() == resolved.as_ref())
+                })
+            })
+        } else {
+            matches(
+                &predicate.operator,
+                capture.node,
+                source,
+                &predicate.args[1..],
+            )
+        };
+        if !matched {
             return Ok(false);
         }
     }

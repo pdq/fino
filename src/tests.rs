@@ -911,6 +911,76 @@ expect = "exists"
 }
 
 #[test]
+fn alias_predicates_use_visible_declarations_in_source_order() {
+    let rule = r#"
+id = "tool-module"
+message = "Inspect this declaration."
+query = '''
+((call target: (dot left: (alias) @_module right: (identifier) @finding))
+ (#eq? @finding "new") (#alias-eq? @_module "Library.Tool"))
+'''
+"#;
+    let (root, strict) = project("", &[rule]);
+    let (fast, problems) = Engine::load_fast(&root.join(".fino/config.toml")).unwrap();
+    assert!(problems.iter().all(|p| p.errors.is_empty()), "{problems:?}");
+    let source = r#"
+Tool.new([])
+alias Library, as: Lib
+alias Lib.{Tool, Other}
+Tool.new([])
+if enabled?() do
+  alias App.Tool
+  Tool.new([])
+else
+  Tool.new([])
+end
+alias Lib.Tool, as: Build
+alias App.Tool
+Tool.new([])
+Build.new([])
+Elixir.Library.Tool.new([])
+"#;
+    for engine in [&strict, &fast] {
+        let hits = lint(engine, "a.ex", source).unwrap();
+        assert_eq!(
+            hits.iter().map(|hit| hit.line).collect::<Vec<_>>(),
+            [5, 10, 15, 16]
+        );
+    }
+}
+
+#[test]
+fn boolean_option_predicate_checks_literal_entries_and_single_arguments() {
+    let rule = r#"
+id = "options"
+message = "Options enable the feature."
+query = '''
+((call target: (identifier) @finding (arguments) @_args)
+ (#eq? @finding "configure") (#option-true? @_args "enabled"))
+'''
+"#;
+    let (root, strict) = project("", &[rule]);
+    let (fast, problems) = Engine::load_fast(&root.join(".fino/config.toml")).unwrap();
+    assert!(problems.iter().all(|p| p.errors.is_empty()), "{problems:?}");
+    let source = r#"
+configure(enabled: true)
+configure([{:enabled, true}])
+configure(%{"enabled" => true})
+configure(%{wrapper: %{enabled: true}})
+configure(%{enabled: false})
+configure(name, enabled: true)
+configure(%{enabled: dynamic()})
+"#;
+    for engine in [&strict, &fast] {
+        let hits = lint(engine, "a.ex", source).unwrap();
+        assert_eq!(
+            hits.iter().map(|hit| hit.line).collect::<Vec<_>>(),
+            [2, 3, 4]
+        );
+    }
+}
+
+#[test]
 fn sibling_positions_ignore_comments_but_not_real_arguments() {
     let rules = [
         "id = 'first'\nmessage = 'm'\nquery = '((arguments (identifier) @finding) (#preceding-count-eq? @finding 0))'\n",

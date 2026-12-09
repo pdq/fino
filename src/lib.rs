@@ -1,8 +1,10 @@
 //! Parallel, syntax-aware Elixir linting driven by declarative rule files.
 //! No application code is evaluated.
+mod aliases;
 mod directives;
 mod engine;
 mod literal;
+mod literal_options;
 mod mask;
 pub mod model;
 mod pattern;

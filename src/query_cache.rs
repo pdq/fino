@@ -82,9 +82,9 @@ fn compile(text: &str) -> Result<Query> {
             if !numeric && !literal {
                 return Err(format!(
                     "unsupported predicate #{}; use #eq?, #match?, #any-of?, their not- forms, \
-                      #name-eq?/#name-any-of?, #atom-eq?/#atom-any-of?, \
+                      #name-eq?/#name-any-of?, #atom-eq?/#atom-any-of?, #alias-eq?/#alias-any-of?, \
                        #count-eq?/#count-gt?/#count-lt?, #line-span-gt?, \
-                       #list-items-gt?, or #preceding-count-eq?/#following-count-eq? @capture N",
+                       #list-items-gt?, #preceding-count-eq?/#following-count-eq?, or #option-true?",
                     predicate.operator
                 ));
             }

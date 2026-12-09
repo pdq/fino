@@ -1,0 +1,175 @@
+//! Resolve static Elixir aliases visible at a source location.
+use crate::Result;
+use std::borrow::Cow;
+use tree_sitter::Node;
+
+struct Declaration<'tree, 'text> {
+    node: Node<'tree>,
+    target: &'text str,
+    grouped_tail: Option<&'text str>,
+}
+
+pub(crate) fn resolve<'a>(
+    mut position: Node,
+    text: &'a [u8],
+    mut account: impl FnMut(usize) -> Result<()>,
+) -> Result<Option<Cow<'a, str>>> {
+    let Some(mut name) = alias_name(position, text) else {
+        return Ok(None);
+    };
+    let mut suffixes = Vec::new();
+    loop {
+        account(name.len())?;
+        if let Some(absolute) = name.strip_prefix("Elixir.") {
+            name = absolute;
+            break;
+        }
+        let (first, suffix) = name.split_once('.').unwrap_or((name, ""));
+        let Some(declaration) = lookup(position, text, first, &mut account)? else {
+            break;
+        };
+        if !suffix.is_empty() {
+            suffixes.push(suffix);
+        }
+        if let Some(tail) = declaration.grouped_tail {
+            suffixes.push(tail);
+        }
+        // The target of an alias is resolved at the declaration, before that
+        // declaration is visible. Each step moves backward in the source.
+        name = declaration.target;
+        position = declaration.node;
+    }
+    if suffixes.is_empty() {
+        return Ok(Some(Cow::Borrowed(name)));
+    }
+    let mut resolved = name.to_owned();
+    for suffix in suffixes.into_iter().rev() {
+        resolved.push('.');
+        resolved.push_str(suffix);
+    }
+    Ok(Some(Cow::Owned(resolved)))
+}
+
+fn alias_name<'a>(node: Node, text: &'a [u8]) -> Option<&'a str> {
+    if node.kind() != "alias" {
+        return None;
+    }
+    node.utf8_text(text).ok()
+}
+
+fn lookup<'tree, 'text>(
+    mut position: Node<'tree>,
+    text: &'text [u8],
+    first: &str,
+    account: &mut impl FnMut(usize) -> Result<()>,
+) -> Result<Option<Declaration<'tree, 'text>>> {
+    while let Some(parent) = position.parent() {
+        account(1)?;
+        let sibling_clause = matches!(
+            position.kind(),
+            "else_block" | "rescue_block" | "catch_block" | "after_block"
+        );
+        if !sibling_clause
+            && matches!(
+                parent.kind(),
+                "source"
+                    | "block"
+                    | "body"
+                    | "do_block"
+                    | "else_block"
+                    | "rescue_block"
+                    | "catch_block"
+                    | "after_block"
+            )
+        {
+            let mut cursor = parent.walk();
+            let mut latest = None;
+            for item in parent.named_children(&mut cursor) {
+                account(1)?;
+                if item.id() == position.id() {
+                    break;
+                }
+                if let Some(binding) = declaration(item, text, first, account)? {
+                    latest = Some(binding);
+                }
+            }
+            if latest.is_some() {
+                return Ok(latest);
+            }
+        }
+        position = parent;
+    }
+    Ok(None)
+}
+
+fn declaration<'tree, 'text>(
+    node: Node<'tree>,
+    text: &'text [u8],
+    first: &str,
+    account: &mut impl FnMut(usize) -> Result<()>,
+) -> Result<Option<Declaration<'tree, 'text>>> {
+    if node.kind() != "call" {
+        return Ok(None);
+    }
+    let Some(target) = node.child_by_field_name("target") else {
+        return Ok(None);
+    };
+    if target.kind() != "identifier" || target.utf8_text(text) != Ok("alias") {
+        return Ok(None);
+    }
+    account(node.byte_range().len())?;
+    let mut cursor = node.walk();
+    let Some(args) = node
+        .named_children(&mut cursor)
+        .find(|n| n.kind() == "arguments")
+    else {
+        return Ok(None);
+    };
+    let mut cursor = args.walk();
+    let mut children = args
+        .named_children(&mut cursor)
+        .filter(|n| n.kind() != "comment");
+    let Some(argument) = children.next() else {
+        return Ok(None);
+    };
+    if let Some(target) = alias_name(argument, text) {
+        let short = children
+            .next()
+            .filter(|n| n.kind() == "keywords")
+            .and_then(|options| explicit_name(options, text))
+            .unwrap_or_else(|| target.rsplit('.').next().unwrap_or(target));
+        return Ok((first == short).then_some(Declaration {
+            node,
+            target,
+            grouped_tail: None,
+        }));
+    }
+    let grouped = || {
+        let prefix = alias_name(argument.child_by_field_name("left")?, text)?;
+        let members = argument
+            .child_by_field_name("right")
+            .filter(|child| child.kind() == "tuple")?;
+        let mut cursor = members.walk();
+        let member = members
+            .named_children(&mut cursor)
+            .filter_map(|item| alias_name(item, text))
+            .find(|name| name.rsplit('.').next() == Some(first))?;
+        Some(Declaration {
+            node,
+            target: prefix,
+            grouped_tail: Some(member),
+        })
+    };
+    Ok(grouped())
+}
+
+fn explicit_name<'a>(options: Node, text: &'a [u8]) -> Option<&'a str> {
+    let mut cursor = options.walk();
+    options.named_children(&mut cursor).find_map(|pair| {
+        let key = pair.child_by_field_name("key")?;
+        if crate::literal::value(key, text, true)?.as_ref() != "as" {
+            return None;
+        }
+        alias_name(pair.child_by_field_name("value")?, text)
+    })
+}
