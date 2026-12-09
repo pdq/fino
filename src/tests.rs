@@ -939,12 +939,16 @@ alias App.Tool
 Tool.new([])
 Build.new([])
 Elixir.Library.Tool.new([])
+alias Library.{Other.Tool, Tool}
+Tool.new([])
+alias Library.{Tool, Other.Tool}
+Tool.new([])
 "#;
     for engine in [&strict, &fast] {
         let hits = lint(engine, "a.ex", source).unwrap();
         assert_eq!(
             hits.iter().map(|hit| hit.line).collect::<Vec<_>>(),
-            [5, 10, 15, 16]
+            [5, 10, 15, 16, 18]
         );
     }
 }
@@ -1008,6 +1012,16 @@ end
 defmodule Nested do
   defmodule Client, do: :ok
   def run, do: App.Service.Client.get()
+end
+defmodule ResolvedCollision do
+  alias App.Service, as: App
+  alias App.Client
+  def run, do: Elixir.App.Client.get()
+end
+alias Other.Client
+defmodule InheritedCollision do
+  def one, do: Client.get()
+  def two, do: App.Service.Client.get()
 end
 "#;
     for engine in [&strict, &fast] {

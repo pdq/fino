@@ -10,14 +10,23 @@ struct Declaration<'tree, 'text> {
 }
 
 pub(crate) fn resolve<'a>(
-    mut position: Node,
+    position: Node,
     text: &'a [u8],
     mut account: impl FnMut(usize) -> Result<()>,
 ) -> Result<Option<Cow<'a, str>>> {
-    let Some(mut name) = alias_name(position, text) else {
+    let Some(name) = alias_name(position, text) else {
         return Ok(None);
     };
-    let mut suffixes = Vec::new();
+    resolve_from(position, name, Vec::new(), text, &mut account).map(Some)
+}
+
+fn resolve_from<'a>(
+    mut position: Node,
+    mut name: &'a str,
+    mut suffixes: Vec<&'a str>,
+    text: &'a [u8],
+    account: &mut impl FnMut(usize) -> Result<()>,
+) -> Result<Cow<'a, str>> {
     loop {
         account(name.len())?;
         if let Some(absolute) = name.strip_prefix("Elixir.") {
@@ -25,7 +34,7 @@ pub(crate) fn resolve<'a>(
             break;
         }
         let (first, suffix) = name.split_once('.').unwrap_or((name, ""));
-        let Some(declaration) = lookup(position, text, first, &mut account)? else {
+        let Some(declaration) = lookup(position, text, first, account)? else {
             break;
         };
         if !suffix.is_empty() {
@@ -40,14 +49,30 @@ pub(crate) fn resolve<'a>(
         position = declaration.node;
     }
     if suffixes.is_empty() {
-        return Ok(Some(Cow::Borrowed(name)));
+        return Ok(Cow::Borrowed(name));
     }
     let mut resolved = name.to_owned();
     for suffix in suffixes.into_iter().rev() {
         resolved.push('.');
         resolved.push_str(suffix);
     }
-    Ok(Some(Cow::Owned(resolved)))
+    Ok(Cow::Owned(resolved))
+}
+
+impl<'text> Declaration<'_, 'text> {
+    fn resolved(
+        &self,
+        text: &'text [u8],
+        account: &mut impl FnMut(usize) -> Result<()>,
+    ) -> Result<Cow<'text, str>> {
+        resolve_from(
+            self.node,
+            self.target,
+            self.grouped_tail.into_iter().collect(),
+            text,
+            account,
+        )
+    }
 }
 
 fn alias_name<'a>(node: Node, text: &'a [u8]) -> Option<&'a str> {
@@ -147,7 +172,8 @@ fn declaration<'tree, 'text>(
         let member = members
             .named_children(&mut cursor)
             .filter_map(|item| alias_name(item, text))
-            .find(|name| name.rsplit('.').next() == Some(first))?;
+            .filter(|name| name.rsplit('.').next() == Some(first))
+            .last()?;
         Some(Declaration {
             node,
             target: prefix,
@@ -199,6 +225,11 @@ pub(crate) fn can_shorten(
     if resolved != bare {
         return Ok(false);
     }
+    if let Some(binding) = lookup(scope, text, short, &mut account)?
+        && binding.resolved(text, &mut account)? != bare
+    {
+        return Ok(false);
+    }
     let mut stack = vec![scope];
     while let Some(item) = stack.pop() {
         account(1)?;
@@ -220,22 +251,10 @@ pub(crate) fn can_shorten(
         {
             return Ok(false);
         }
-        if let Some(binding) = declaration(item, text, short, &mut account)? {
-            let direct_name = binding
-                .target
-                .strip_prefix("Elixir.")
-                .unwrap_or(binding.target);
-            let matches = match binding.grouped_tail {
-                Some(tail) => {
-                    bare.strip_prefix(direct_name)
-                        .and_then(|rest| rest.strip_prefix('.'))
-                        == Some(tail)
-                }
-                None => direct_name == bare,
-            };
-            if !matches {
-                return Ok(false);
-            }
+        if let Some(binding) = declaration(item, text, short, &mut account)?
+            && binding.resolved(text, &mut account)? != bare
+        {
+            return Ok(false);
         }
         if call_name(item, text) != Some("quote") {
             let mut cursor = item.walk();
