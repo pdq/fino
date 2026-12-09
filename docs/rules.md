@@ -17,6 +17,11 @@ does not leak declarations out of branches or functions. Explicit
 `Elixir.` references bypass alias lookup. These predicates do not expand
 macros, imports, or expressions such as `__MODULE__`.
 
+`#alias-can-shorten? @module` checks whether the final component of a
+qualified alias can serve as a shorter name in its owning module. It checks for
+conflicting alias declarations, nested module names, and qualified references
+without applying any rewrite.
+
 `#option-true? @options "enabled"` matches an explicit `enabled: true` in
 a literal map or list of key-value pairs, including a quoted key. A capture
 may also be an argument list containing just that map or list. The predicate

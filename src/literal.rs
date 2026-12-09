@@ -3,7 +3,7 @@ use std::borrow::Cow;
 use tree_sitter::Node;
 use unicode_normalization::UnicodeNormalization;
 
-pub(crate) const PREDICATES: [&str; 7] = [
+pub(crate) const PREDICATES: [&str; 8] = [
     "name-eq?",
     "name-any-of?",
     "atom-eq?",
@@ -11,6 +11,7 @@ pub(crate) const PREDICATES: [&str; 7] = [
     "alias-eq?",
     "alias-any-of?",
     "option-true?",
+    "alias-can-shorten?",
 ];
 
 /// Names are identifiers or quoted remote-call names. Atoms are a distinct
@@ -182,7 +183,9 @@ pub(crate) fn predicate(
     for capture in found.captures.iter().filter(|c| c.index == *index) {
         present = true;
         account(capture.node.byte_range().len())?;
-        let matched = if predicate.operator.starts_with("alias-") {
+        let matched = if predicate.operator.as_ref() == "alias-can-shorten?" {
+            crate::aliases::can_shorten(capture.node, source, &mut account)?
+        } else if predicate.operator.starts_with("alias-") {
             crate::aliases::resolve(capture.node, source, &mut account)?.is_some_and(|resolved| {
                 predicate.args[1..].iter().any(|arg| {
                     matches!(arg, tree_sitter::QueryPredicateArg::String(name) if name.as_ref() == resolved.as_ref())

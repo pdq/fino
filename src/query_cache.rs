@@ -74,15 +74,20 @@ fn compile(text: &str) -> Result<Query> {
                     predicate.args.first(),
                     Some(tree_sitter::QueryPredicateArg::Capture(_))
                 )
-                && predicate.args.len() >= 2
-                && (predicate.operator.ends_with("any-of?") || predicate.args.len() == 2)
+                && (if predicate.operator.as_ref() == "alias-can-shorten?" {
+                    predicate.args.len() == 1
+                } else if predicate.operator.ends_with("any-of?") {
+                    predicate.args.len() >= 2
+                } else {
+                    predicate.args.len() == 2
+                })
                 && predicate.args[1..]
                     .iter()
                     .all(|arg| matches!(arg, tree_sitter::QueryPredicateArg::String(_)));
             if !numeric && !literal {
                 return Err(format!(
                     "unsupported predicate #{}; use #eq?, #match?, #any-of?, their not- forms, \
-                      #name-eq?/#name-any-of?, #atom-eq?/#atom-any-of?, #alias-eq?/#alias-any-of?, \
+                      #name-eq?/#name-any-of?, #atom-eq?/#atom-any-of?, #alias-eq?/#alias-any-of?, #alias-can-shorten?, \
                        #count-eq?/#count-gt?/#count-lt?, #line-span-gt?, \
                        #list-items-gt?, #preceding-count-eq?/#following-count-eq?, or #option-true?",
                     predicate.operator

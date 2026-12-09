@@ -108,13 +108,7 @@ fn declaration<'tree, 'text>(
     first: &str,
     account: &mut impl FnMut(usize) -> Result<()>,
 ) -> Result<Option<Declaration<'tree, 'text>>> {
-    if node.kind() != "call" {
-        return Ok(None);
-    }
-    let Some(target) = node.child_by_field_name("target") else {
-        return Ok(None);
-    };
-    if target.kind() != "identifier" || target.utf8_text(text) != Ok("alias") {
+    if call_name(node, text) != Some("alias") {
         return Ok(None);
     }
     account(node.byte_range().len())?;
@@ -172,4 +166,92 @@ fn explicit_name<'a>(options: Node, text: &'a [u8]) -> Option<&'a str> {
         }
         alias_name(pair.child_by_field_name("value")?, text)
     })
+}
+
+pub(crate) fn can_shorten(
+    node: Node,
+    text: &[u8],
+    mut account: impl FnMut(usize) -> Result<()>,
+) -> Result<bool> {
+    let Some(name) = alias_name(node, text) else {
+        return Ok(false);
+    };
+    let Some((_, short)) = name.rsplit_once('.') else {
+        return Ok(false);
+    };
+    let mut owner = node.parent();
+    let mut scope = None;
+    while let Some(ancestor) = owner {
+        account(1)?;
+        if call_name(ancestor, text) == Some("defmodule") {
+            scope = Some(ancestor);
+            break;
+        }
+        owner = ancestor.parent();
+    }
+    let Some(scope) = scope else {
+        return Ok(false);
+    };
+    let bare = name.strip_prefix("Elixir.").unwrap_or(name);
+    let Some(resolved) = resolve(node, text, &mut account)? else {
+        return Ok(false);
+    };
+    if resolved != bare {
+        return Ok(false);
+    }
+    let mut stack = vec![scope];
+    while let Some(item) = stack.pop() {
+        account(1)?;
+        if item != scope && call_name(item, text) == Some("defmodule") {
+            let nested_name = item
+                .named_children(&mut item.walk())
+                .find(|child| child.kind() == "arguments")
+                .and_then(|args| args.named_children(&mut args.walk()).next())
+                .and_then(|alias| alias_name(alias, text));
+            if nested_name.is_some_and(|nested| nested.rsplit('.').next() == Some(short)) {
+                return Ok(false);
+            }
+            continue;
+        }
+        if let Some(access) = alias_name(item, text)
+            && let Some((_, leaf)) = access.rsplit_once('.')
+            && leaf == short
+            && access.strip_prefix("Elixir.").unwrap_or(access) != bare
+        {
+            return Ok(false);
+        }
+        if let Some(binding) = declaration(item, text, short, &mut account)? {
+            let direct_name = binding
+                .target
+                .strip_prefix("Elixir.")
+                .unwrap_or(binding.target);
+            let matches = match binding.grouped_tail {
+                Some(tail) => {
+                    bare.strip_prefix(direct_name)
+                        .and_then(|rest| rest.strip_prefix('.'))
+                        == Some(tail)
+                }
+                None => direct_name == bare,
+            };
+            if !matches {
+                return Ok(false);
+            }
+        }
+        if call_name(item, text) != Some("quote") {
+            let mut cursor = item.walk();
+            stack.extend(item.named_children(&mut cursor));
+        }
+    }
+    Ok(true)
+}
+
+fn call_name<'a>(node: Node, text: &'a [u8]) -> Option<&'a str> {
+    if node.kind() != "call" {
+        return None;
+    }
+    let target = node.child_by_field_name("target")?;
+    if target.kind() != "identifier" {
+        return None;
+    }
+    target.utf8_text(text).ok()
 }

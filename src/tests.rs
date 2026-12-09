@@ -981,6 +981,42 @@ configure(%{enabled: dynamic()})
 }
 
 #[test]
+fn alias_shortening_respects_conflicts_in_the_owning_module() {
+    let rule = r#"
+id = "shorten"
+message = "Shorten this alias."
+query = '''
+((dot left: (alias) @finding right: (identifier))
+ (#match? @finding "^(?:[^.]+\\.){2}") (#alias-can-shorten? @finding))
+'''
+"#;
+    let (root, strict) = project("", &[rule]);
+    let (fast, problems) = Engine::load_fast(&root.join(".fino/config.toml")).unwrap();
+    assert!(problems.iter().all(|p| p.errors.is_empty()), "{problems:?}");
+    let source = r#"
+defmodule Unambiguous do
+  def run, do: App.Service.Client.get()
+end
+defmodule SameShortName do
+  def run, do: App.Service.Client.get()
+  def other, do: App.Web.Client.get()
+end
+defmodule RenamedImport do
+  alias App.Web.Service, as: Client
+  def run, do: App.Service.Client.get()
+end
+defmodule Nested do
+  defmodule Client, do: :ok
+  def run, do: App.Service.Client.get()
+end
+"#;
+    for engine in [&strict, &fast] {
+        let hits = lint(engine, "a.ex", source).unwrap();
+        assert_eq!(hits.iter().map(|hit| hit.line).collect::<Vec<_>>(), [3]);
+    }
+}
+
+#[test]
 fn sibling_positions_ignore_comments_but_not_real_arguments() {
     let rules = [
         "id = 'first'\nmessage = 'm'\nquery = '((arguments (identifier) @finding) (#preceding-count-eq? @finding 0))'\n",
