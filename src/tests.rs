@@ -937,6 +937,8 @@ expect = "exists"
         assert_eq!(findings.iter().map(|hit| hit.line).collect::<Vec<_>>(), [1]);
         let deep = format!("wrap({}wrap(leaf){})", "[".repeat(64), "]".repeat(64));
         assert_eq!(lint(engine, "a.ex", &deep).unwrap().len(), 1);
+        let wide = "wrap(wrap(leaf))\n".repeat(3_200);
+        assert_eq!(lint(engine, "a.ex", &wide).unwrap().len(), 3_200);
     }
 }
 

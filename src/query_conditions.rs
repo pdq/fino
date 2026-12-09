@@ -516,6 +516,7 @@ impl<'tree> Binding<'tree> {
 
 pub(crate) struct Evaluator<'tree> {
     root: Node<'tree>,
+    parents: Option<HashMap<usize, Node<'tree>>>,
     cursor: Option<QueryCursor>,
     match_limit: u32,
     cache: HashMap<(usize, usize), bool>,
@@ -531,6 +532,7 @@ impl<'tree> Evaluator<'tree> {
     pub(crate) fn new(root: Node<'tree>, match_limit: u32) -> Self {
         Self {
             root,
+            parents: None,
             cursor: None,
             match_limit,
             cache: HashMap::new(),
@@ -557,6 +559,30 @@ impl<'tree> Evaluator<'tree> {
             .checked_sub(nodes)
             .ok_or("capture pipeline scope work limit exceeded")?;
         Ok(())
+    }
+
+    fn index_parents(&mut self) -> Result<()> {
+        let mut parents = HashMap::new();
+        let mut cursor = self.root.walk();
+        let mut path = Vec::new();
+        loop {
+            let current = cursor.node();
+            self.charge(1)?;
+            if let Some(&parent) = path.last() {
+                parents.insert(current.id(), parent);
+            }
+            if cursor.goto_first_child() {
+                path.push(current);
+                continue;
+            }
+            while !cursor.goto_next_sibling() {
+                if !cursor.goto_parent() {
+                    self.parents = Some(parents);
+                    return Ok(());
+                }
+                path.pop();
+            }
+        }
     }
 
     fn unwrap(
@@ -888,18 +914,19 @@ impl<'tree> Evaluator<'tree> {
                         stop_at,
                     } => {
                         let mut count = 0;
-                        let mut path = Vec::new();
-                        let mut current = self.root;
-                        while current != node {
-                            // The native descent may inspect each child to find
-                            // the one containing the capture.
-                            self.charge(current.child_count().max(1))?;
-                            path.push(current);
-                            current = current
-                                .child_with_descendant(node)
-                                .ok_or("capture lies outside its syntax tree")?;
+                        // Walk the tree once per file, only when needed. Reuse
+                        // the index across captures to avoid repeated root scans.
+                        if self.parents.is_none() {
+                            self.index_parents()?;
                         }
-                        for parent in path.into_iter().rev() {
+                        let mut ancestor = node;
+                        while let Some(parent) = self
+                            .parents
+                            .as_ref()
+                            .and_then(|parents| parents.get(&ancestor.id()))
+                            .copied()
+                        {
+                            self.charge(1)?;
                             if let Some(boundary) = stop_at
                                 && self.ancestor_matches(boundary, parent, text)?
                             {
@@ -911,6 +938,7 @@ impl<'tree> Evaluator<'tree> {
                                     break;
                                 }
                             }
+                            ancestor = parent;
                         }
                         count >= *min_matches
                     }
