@@ -165,6 +165,10 @@ fn declaration<'tree, 'text>(
             .next()
             .and_then(|options| explicit_binding(options, text))
             .and_then(|binding| alias_name(binding, text))
+            .map(|name| match name.split_once('.') {
+                Some((root, short)) if root.trim() == "Elixir" => short,
+                _ => name,
+            })
             .unwrap_or_else(|| target.rsplit('.').next().unwrap_or(target))
             .trim();
         return Ok((first == short).then_some(Declaration {
@@ -271,30 +275,34 @@ fn collision_free(
     {
         return Ok(false);
     }
-    let mut stack = vec![scope];
+    let mut stack = vec![(scope, false)];
     let mut bindings = HashSet::new();
-    while let Some(item) = stack.pop() {
+    while let Some((item, mut nested)) = stack.pop() {
         account(1)?;
         if bindings.remove(&item.id()) {
             continue;
         }
         let form = call_name(item, text);
         if item != scope && form == Some("defmodule") {
-            let nested_name = item
-                .named_children(&mut item.walk())
-                .find(|child| child.kind() == "arguments")
-                .and_then(|args| args.named_children(&mut args.walk()).next())
-                .and_then(|alias| alias_name(alias, text));
-            if nested_name
-                .is_some_and(|nested| nested.split('.').next().map(str::trim) == Some(short))
-            {
-                return Ok(false);
+            if let Some(name) = alias_arguments(item).and_then(|args| {
+                args.named_children(&mut args.walk())
+                    .find(|node| node.kind() != "comment")
+            }) {
+                if !nested
+                    && alias_name(name, text)
+                        .is_some_and(|name| name.split('.').next().map(str::trim) == Some(short))
+                {
+                    return Ok(false);
+                }
+                // This node declares a module rather than referring to one.
+                bindings.insert(name.id());
             }
-            continue;
+            nested = true;
         }
         if let Some(access) = alias_name(item, text) {
             let access = normalize_alias(access);
-            if let Some((_, leaf)) = access.rsplit_once('.')
+            if !nested
+                && let Some((_, leaf)) = access.rsplit_once('.')
                 && leaf == short
                 && access.strip_prefix("Elixir.").unwrap_or(&access) != bare
             {
@@ -306,7 +314,8 @@ fn collision_free(
                 return Ok(false);
             }
         }
-        if let Some(binding) = declaration(item, text, short, account)?
+        if !nested
+            && let Some(binding) = declaration(item, text, short, account)?
             && binding.resolved(text, account)? != bare
         {
             return Ok(false);
@@ -323,7 +332,10 @@ fn collision_free(
         }
         if form != Some("quote") {
             let mut cursor = item.walk();
-            stack.extend(item.named_children(&mut cursor));
+            stack.extend(
+                item.named_children(&mut cursor)
+                    .map(|child| (child, nested)),
+            );
         }
     }
     Ok(true)
