@@ -911,6 +911,177 @@ expect = "exists"
 }
 
 #[test]
+fn alias_predicates_use_visible_declarations_in_source_order() {
+    let rule = r#"
+id = "tool-module"
+message = "Inspect this declaration."
+query = '''
+((call target: (dot left: (alias) @_module right: (identifier) @finding))
+ (#eq? @finding "new") (#alias-eq? @_module "Library.Tool"))
+'''
+"#;
+    let (root, strict) = project("", &[rule]);
+    let (fast, problems) = Engine::load_fast(&root.join(".fino/config.toml")).unwrap();
+    assert!(problems.iter().all(|p| p.errors.is_empty()), "{problems:?}");
+    let source = r#"
+Tool.new([])
+alias Library, as: Lib
+alias Lib.{Tool, Other}
+Tool.new([])
+if enabled?() do
+  alias App.Tool
+  Tool.new([])
+else
+  Tool.new([])
+end
+alias Lib.Tool, as: Build
+alias App.Tool
+Tool.new([])
+Build.new([])
+Elixir.Library.Tool.new([])
+alias Library.{Other.Tool, Tool}
+Tool.new([])
+alias Library.{Tool, Other.Tool}
+Tool.new([])
+alias Library.Tool, [as: Builder]
+Builder.new([])
+Tool.new([])
+alias Library . Tool, [as: Spaced]
+Spaced.new([])
+Elixir . Library . Tool.new([])
+alias Library.Tool, as: Elixir.Explicit
+Explicit.new([])
+"#;
+    for engine in [&strict, &fast] {
+        let hits = lint(engine, "a.ex", source).unwrap();
+        assert_eq!(
+            hits.iter().map(|hit| hit.line).collect::<Vec<_>>(),
+            [5, 10, 15, 16, 18, 22, 25, 26, 28]
+        );
+    }
+}
+
+#[test]
+fn boolean_option_predicate_checks_literal_entries_and_single_arguments() {
+    let rule = r#"
+id = "options"
+message = "Options enable the feature."
+query = '''
+((call target: (identifier) @finding (arguments) @_args)
+ (#eq? @finding "configure") (#option-true? @_args "enabled"))
+'''
+"#;
+    let (root, strict) = project("", &[rule]);
+    let (fast, problems) = Engine::load_fast(&root.join(".fino/config.toml")).unwrap();
+    assert!(problems.iter().all(|p| p.errors.is_empty()), "{problems:?}");
+    let source = r#"
+configure(enabled: true)
+configure([{:enabled, true}])
+configure(%{"enabled" => true})
+configure(%{wrapper: %{enabled: true}})
+configure(%{enabled: false})
+configure(name, enabled: true)
+configure(%{enabled: dynamic()})
+configure([enabled: (true)])
+configure(%{("enabled") => true})
+configure([enabled: (dynamic(); true)])
+"#;
+    for engine in [&strict, &fast] {
+        let hits = lint(engine, "a.ex", source).unwrap();
+        assert_eq!(
+            hits.iter().map(|hit| hit.line).collect::<Vec<_>>(),
+            [2, 3, 4, 9, 10]
+        );
+    }
+}
+
+#[test]
+fn alias_shortening_respects_conflicts_in_the_owning_module() {
+    let rule = r#"
+id = "shorten"
+message = "Shorten this alias."
+query = '''
+((dot left: (alias) @finding right: (identifier))
+ (#match? @finding "^(?:[^.]+\\.){2}") (#alias-can-shorten? @finding))
+'''
+"#;
+    let (root, strict) = project("", &[rule]);
+    let (fast, problems) = Engine::load_fast(&root.join(".fino/config.toml")).unwrap();
+    assert!(problems.iter().all(|p| p.errors.is_empty()), "{problems:?}");
+    let source = r#"
+defmodule Unambiguous do
+  def run, do: App.Service.Client.get()
+end
+defmodule SameShortName do
+  def run, do: App.Service.Client.get()
+  def other, do: App.Web.Client.get()
+end
+defmodule RenamedImport do
+  alias App.Web.Service, as: Client
+  def run, do: App.Service.Client.get()
+end
+defmodule Nested do
+  defmodule Client.Foo, do: :ok
+  def run, do: App.Service.Client.get()
+end
+defmodule RootReferences do
+  def one, do: Agent.Sub.get()
+  def two, do: App.Service.Agent.get()
+  def three, do: Worker.get()
+  def four, do: App.Service.Worker.get()
+end
+defmodule ResolvedCollision do
+  alias App.Service, as: App
+  alias App.Client
+  def run, do: Elixir.App.Client.get()
+end
+alias Other.Client
+defmodule InheritedCollision do
+  def one, do: Client.get()
+  def two, do: App.Service.Client.get()
+end
+"#;
+    for engine in [&strict, &fast] {
+        let hits = lint(engine, "a.ex", source).unwrap();
+        assert_eq!(hits.iter().map(|hit| hit.line).collect::<Vec<_>>(), [3]);
+        let existing = r#"
+defmodule Existing do
+  alias App . Service . Client, [as: Client]
+  def run, do: App.Service.Client.get()
+end
+defmodule TargetReference do
+  alias Client.Worker, as: Worker
+  def run, do: App.Service.Client.get()
+end
+defmodule RootedBinding do
+  alias Other.Tool, as: Elixir.Client
+  def run, do: App.Service.Client.get()
+end
+defmodule InheritedReference do
+  defmodule Inner do
+    def run, do: Client.get()
+  end
+  def run, do: App.Service.Client.get()
+end
+defmodule MatchingInheritedReference do
+  alias App.Service.Client
+  defmodule Inner do
+    def run, do: Client.get()
+  end
+  def run, do: App.Service.Client.get()
+end
+"#;
+        let hits = lint(engine, "a.ex", existing).unwrap();
+        assert_eq!(hits.iter().map(|hit| hit.line).collect::<Vec<_>>(), [4, 25]);
+        let wide = format!(
+            "defmodule Wide do\n  def run do\n{}  end\nend\n",
+            "    App.Service.Client.get()\n".repeat(7_000)
+        );
+        assert_eq!(lint(engine, "a.ex", &wide).unwrap().len(), 7_000);
+    }
+}
+
+#[test]
 fn counts_matching_ancestors_up_to_a_scope_boundary() {
     let rule = r#"
 id = "nested"

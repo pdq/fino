@@ -3,11 +3,18 @@ use std::borrow::Cow;
 use tree_sitter::Node;
 use unicode_normalization::UnicodeNormalization;
 
-pub(crate) const PREDICATES: [&str; 4] = ["name-eq?", "name-any-of?", "atom-eq?", "atom-any-of?"];
+pub(crate) const PREDICATES: [&str; 8] = [
+    "name-eq?",
+    "name-any-of?",
+    "atom-eq?",
+    "atom-any-of?",
+    "alias-eq?",
+    "alias-any-of?",
+    "option-true?",
+    "alias-can-shorten?",
+];
 
-/// Names are identifiers or quoted remote-call names. Atoms are a distinct
-/// category: a string containing "false" must not be treated as the atom false.
-pub(crate) fn value<'a>(mut node: Node, source: &'a [u8], atom: bool) -> Option<Cow<'a, str>> {
+pub(crate) fn unwrap_singleton(mut node: Node) -> Option<Node> {
     while node.kind() == "block" {
         let mut cursor = node.walk();
         let mut children = node
@@ -19,6 +26,13 @@ pub(crate) fn value<'a>(mut node: Node, source: &'a [u8], atom: bool) -> Option<
         }
         node = first;
     }
+    Some(node)
+}
+
+/// Names are identifiers or quoted remote-call names. Atoms are a distinct
+/// category: a string containing "false" must not be treated as the atom false.
+pub(crate) fn value<'a>(node: Node, source: &'a [u8], atom: bool) -> Option<Cow<'a, str>> {
+    let node = unwrap_singleton(node)?;
     let text = std::str::from_utf8(source.get(node.byte_range())?).ok()?;
     // Elixir normalizes unquoted identifiers and atoms to NFC; quoted
     // atoms keep their written form.
@@ -139,6 +153,12 @@ fn matches(
     source: &[u8],
     expected: &[tree_sitter::QueryPredicateArg],
 ) -> bool {
+    if operator == "option-true?" {
+        let [tree_sitter::QueryPredicateArg::String(key)] = expected else {
+            return false;
+        };
+        return crate::literal_options::contains_true(node, key, source);
+    }
     let Some(value) = value(node, source, operator.starts_with("atom-")) else {
         return false;
     };
@@ -149,10 +169,11 @@ fn matches(
 
 /// Shared predicate semantics. Scoped queries supply bounded accounting; the
 /// ordinary scanner supplies an infallible callback.
-pub(crate) fn predicate(
+pub(crate) fn predicate<'tree>(
     predicate: &tree_sitter::QueryPredicate,
-    found: &tree_sitter::QueryMatch,
+    found: &tree_sitter::QueryMatch<'_, 'tree>,
     source: &[u8],
+    aliases: &mut crate::aliases::AliasFacts<'tree>,
     mut account: impl FnMut(usize) -> crate::Result<()>,
 ) -> crate::Result<bool> {
     let Some(tree_sitter::QueryPredicateArg::Capture(index)) = predicate.args.first() else {
@@ -168,12 +189,23 @@ pub(crate) fn predicate(
     for capture in found.captures.iter().filter(|c| c.index == *index) {
         present = true;
         account(capture.node.byte_range().len())?;
-        if !matches(
-            &predicate.operator,
-            capture.node,
-            source,
-            &predicate.args[1..],
-        ) {
+        let matched = if predicate.operator.as_ref() == "alias-can-shorten?" {
+            crate::aliases::can_shorten(capture.node, source, aliases, &mut account)?
+        } else if predicate.operator.starts_with("alias-") {
+            crate::aliases::resolve(capture.node, source, aliases, &mut account)?.is_some_and(|resolved| {
+                predicate.args[1..].iter().any(|arg| {
+                    matches!(arg, tree_sitter::QueryPredicateArg::String(name) if name.as_ref() == resolved.as_ref())
+                })
+            })
+        } else {
+            matches(
+                &predicate.operator,
+                capture.node,
+                source,
+                &predicate.args[1..],
+            )
+        };
+        if !matched {
             return Ok(false);
         }
     }

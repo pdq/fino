@@ -21,18 +21,27 @@ const MAX_SCOPE_CAPTURES: usize = 100_000;
 // Bounds Fino-evaluated predicates in ordinary queries, per file.
 const MAX_QUERY_PREDICATE_WORK: usize = 20_000_000;
 
-struct PredicateBudget(usize);
+struct PredicateBudget<'tree> {
+    remaining: usize,
+    aliases: crate::aliases::AliasFacts<'tree>,
+}
 
-impl Default for PredicateBudget {
+impl Default for PredicateBudget<'_> {
     fn default() -> Self {
-        Self(MAX_QUERY_PREDICATE_WORK)
+        Self {
+            remaining: MAX_QUERY_PREDICATE_WORK,
+            aliases: Default::default(),
+        }
     }
 }
 
-impl PredicateBudget {
+impl PredicateBudget<'_> {
     fn charge(&mut self, amount: usize) -> Result<()> {
-        self.0 = self
-            .0
+        Self::charge_remaining(&mut self.remaining, amount)
+    }
+
+    fn charge_remaining(remaining: &mut usize, amount: usize) -> Result<()> {
+        *remaining = remaining
             .checked_sub(amount)
             .ok_or("query predicate work limit exceeded")?;
         Ok(())
@@ -371,17 +380,19 @@ pub(crate) fn list_items_gt(
 }
 
 /// Tree-sitter evaluates text predicates; Fino handles syntax and decoded names.
-fn predicates_hold(
+fn predicates_hold<'tree>(
     query: &tree_sitter::Query,
-    found: &tree_sitter::QueryMatch,
+    found: &tree_sitter::QueryMatch<'_, 'tree>,
     text: &[u8],
     siblings: &mut SiblingPositions,
-    work: &mut PredicateBudget,
+    work: &mut PredicateBudget<'tree>,
 ) -> Result<bool> {
     use tree_sitter::QueryPredicateArg::{Capture, String as Text};
     for predicate in query.general_predicates(found.pattern_index) {
         if crate::literal::PREDICATES.contains(&predicate.operator.as_ref()) {
-            if !crate::literal::predicate(predicate, found, text, |amount| work.charge(amount))? {
+            if !crate::literal::predicate(predicate, found, text, &mut work.aliases, |amount| {
+                PredicateBudget::charge_remaining(&mut work.remaining, amount)
+            })? {
                 return Ok(false);
             }
             continue;
@@ -475,7 +486,7 @@ struct FileCtx<'text, 'tree> {
     conditions: crate::query_conditions::Evaluator<'tree>,
     pattern_work: crate::pattern::Work,
     siblings: SiblingPositions,
-    predicate_work: PredicateBudget,
+    predicate_work: PredicateBudget<'tree>,
 }
 
 impl FileCtx<'_, '_> {

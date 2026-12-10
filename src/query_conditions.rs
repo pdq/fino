@@ -312,7 +312,7 @@ impl Progress {
     }
 }
 
-struct QueryWork {
+struct QueryWork<'tree> {
     candidates: usize,
     predicates: usize,
     native: usize,
@@ -320,9 +320,10 @@ struct QueryWork {
     per_query_time: Duration,
     child_counts: HashMap<usize, usize>,
     siblings: crate::scan::SiblingPositions,
+    aliases: crate::aliases::AliasFacts<'tree>,
 }
 
-impl Default for QueryWork {
+impl Default for QueryWork<'_> {
     fn default() -> Self {
         Self {
             candidates: MAX_QUERY_CANDIDATES,
@@ -332,14 +333,18 @@ impl Default for QueryWork {
             per_query_time: QUERY_DEADLINE,
             child_counts: HashMap::new(),
             siblings: crate::scan::SiblingPositions::default(),
+            aliases: Default::default(),
         }
     }
 }
 
-impl QueryWork {
+impl<'tree> QueryWork<'tree> {
     fn predicate_work(&mut self, amount: usize) -> Result<()> {
-        self.predicates = self
-            .predicates
+        Self::charge_predicates(&mut self.predicates, amount)
+    }
+
+    fn charge_predicates(remaining: &mut usize, amount: usize) -> Result<()> {
+        *remaining = remaining
             .checked_sub(amount)
             .ok_or("auxiliary query predicate work limit exceeded")?;
         Ok(())
@@ -365,7 +370,7 @@ impl QueryWork {
     fn predicates_hold(
         &mut self,
         query: &Query,
-        found: &QueryMatch,
+        found: &QueryMatch<'_, 'tree>,
         progress: &Progress,
         text: &[u8],
     ) -> Result<bool> {
@@ -373,10 +378,16 @@ impl QueryWork {
         for predicate in query.general_predicates(found.pattern_index) {
             self.predicate_work(1)?;
             if crate::literal::PREDICATES.contains(&predicate.operator.as_ref()) {
-                if !crate::literal::predicate(predicate, found, text, |amount| {
-                    self.predicate_work(amount)?;
-                    progress.check()
-                })? {
+                if !crate::literal::predicate(
+                    predicate,
+                    found,
+                    text,
+                    &mut self.aliases,
+                    |amount| {
+                        Self::charge_predicates(&mut self.predicates, amount)?;
+                        progress.check()
+                    },
+                )? {
                     return Ok(false);
                 }
                 continue;
@@ -453,7 +464,7 @@ impl<'tree> Search<'_, 'tree, '_> {
     fn run(
         &self,
         cursor: &mut QueryCursor,
-        work: &mut QueryWork,
+        work: &mut QueryWork<'tree>,
         mut visit: impl FnMut(&QueryMatch<'_, 'tree>) -> bool,
     ) -> Result<()> {
         let started = Instant::now();
@@ -525,7 +536,7 @@ pub(crate) struct Evaluator<'tree> {
     stages: HashMap<(usize, usize), Option<Vec<Node<'tree>>>>,
     remaining: usize,
     stage_remaining: usize,
-    work: QueryWork,
+    work: QueryWork<'tree>,
 }
 
 impl<'tree> Evaluator<'tree> {

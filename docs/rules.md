@@ -8,6 +8,25 @@ for project setup.
 For the experimental Elixir-shaped authoring layer, see
 [patterns](patterns.md). Raw queries remain available for advanced cases.
 
+## Static aliases in queries
+
+`#alias-eq? @module "Library.Tool"` compares a captured alias after resolving
+visible `alias` declarations. `#alias-any-of?` accepts several names. Resolution
+uses declarations above the capture, supports `as:` and grouped aliases, and
+does not leak declarations out of branches or functions. Explicit
+`Elixir.` references bypass alias lookup. These predicates do not expand
+macros, imports, or expressions such as `__MODULE__`.
+
+`#alias-can-shorten? @module` checks whether the final component of a
+qualified alias can serve as a shorter name in its owning module. It checks for
+conflicting alias declarations, nested module names, and qualified references
+without applying any rewrite.
+
+`#option-true? @options "enabled"` matches an explicit `enabled: true` in
+a literal map or list of key-value pairs, including a quoted key. A capture
+may also be an argument list containing just that map or list. The predicate
+does not check nested maps or evaluate the option value.
+
 ## Author and verify
 
 1. State what should fail and the closest case that should pass.
