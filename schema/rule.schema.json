@@ -5,7 +5,7 @@
   "type": "object",
   "properties": {
     "branches": {
-      "description": "Alternative query pipelines for one logical rule. Findings at the same\nsource range are reported once, even when several branches match.\nCannot be combined with top-level query, stages, conditions or comparisons.",
+      "description": "Alternative query pipelines for one logical rule. Findings with the same\nsource range and message are reported once when several branches match.\nCannot be combined with top-level query, stages, conditions or comparisons.",
       "type": "array",
       "items": {
         "$ref": "#/definitions/QueryBranch"
@@ -534,6 +534,13 @@
             "$ref": "#/definitions/QueryCondition"
           }
         },
+        "message": {
+          "description": "Override the rule's error message for this branch.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "query": {
           "type": "string"
         },
@@ -541,6 +548,16 @@
           "type": "array",
           "items": {
             "$ref": "#/definitions/QueryStage"
+          }
+        },
+        "suppressions": {
+          "description": "Suppression targets that apply only to findings produced by this branch.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           }
         }
       },
@@ -576,7 +593,7 @@
           }
         },
         "min_matches": {
-          "description": "Minimum matching direct children; only meaningful for the children relation.",
+          "description": "Minimum matching nodes for the children and ancestors relations.",
           "type": "integer",
           "format": "uint",
           "default": 1,
@@ -587,13 +604,20 @@
           "type": "string"
         },
         "relation": {
-          "description": "Search the capture and its descendants (default), its root only, or each immediate named child.",
+          "description": "Search the capture's subtree (default), its root, its children, or its ancestors.",
           "allOf": [
             {
               "$ref": "#/definitions/QueryRelation"
             }
           ],
           "default": "descendant-or-self"
+        },
+        "stop_at": {
+          "description": "Stop before an ancestor whose root matches this query. Ancestors only.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "unwrap_singleton": {
           "description": "Singleton wrapper kinds to remove from each child root.",
@@ -623,7 +647,8 @@
       "enum": [
         "descendant-or-self",
         "root",
-        "children"
+        "children",
+        "ancestors"
       ]
     },
     "QueryStage": {

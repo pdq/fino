@@ -977,6 +977,38 @@ fn module_path_rejects_elixir_shaped_patterns() {
 }
 
 #[test]
+fn counts_matching_ancestors_up_to_a_scope_boundary() {
+    let rule = r#"
+id = "nested"
+message = "Too many enclosing calls."
+query = '((identifier) @finding (#eq? @finding "leaf"))'
+
+[[conditions]]
+capture = "finding"
+relation = "ancestors"
+min_matches = 2
+query = '''
+((call target: (identifier) @_name) (#eq? @_name "wrap"))
+((call target: (identifier) @_name) (#eq? @_name "wrap"))
+'''
+stop_at = '((call target: (identifier) @_name) (#eq? @_name "boundary"))'
+expect = "exists"
+"#;
+    let (root, strict) = project("", &[rule]);
+    let (fast, problems) = Engine::load_fast(&root.join(".fino/config.toml")).unwrap();
+    assert!(problems.iter().all(|p| p.errors.is_empty()), "{problems:?}");
+    let source = "wrap([wrap(leaf)])\nwrap(boundary(wrap(leaf)))\nwrap(leaf)\n";
+    for engine in [&strict, &fast] {
+        let findings = lint(engine, "a.ex", source).unwrap();
+        assert_eq!(findings.iter().map(|hit| hit.line).collect::<Vec<_>>(), [1]);
+        let deep = format!("wrap({}wrap(leaf){})", "[".repeat(64), "]".repeat(64));
+        assert_eq!(lint(engine, "a.ex", &deep).unwrap().len(), 1);
+        let wide = "wrap(wrap(leaf))\n".repeat(3_200);
+        assert_eq!(lint(engine, "a.ex", &wide).unwrap().len(), 3_200);
+    }
+}
+
+#[test]
 fn sibling_positions_ignore_comments_but_not_real_arguments() {
     let rules = [
         "id = 'first'\nmessage = 'm'\nquery = '((arguments (identifier) @finding) (#preceding-count-eq? @finding 0))'\n",
@@ -1585,7 +1617,15 @@ fn capture_conditions_validate_both_loading_paths() {
         ),
         (
             "capture = '_scope'\nquery = '(identifier)'\nexpect = 'exists'\nmin_matches = 2",
-            "child-only",
+            "min_matches requires relation",
+        ),
+        (
+            "capture = '_scope'\nquery = '(identifier)'\nexpect = 'exists'\nstop_at = '(call)'",
+            "stop_at requires relation",
+        ),
+        (
+            "capture = '_scope'\nquery = '(identifier)'\nexpect = 'exists'\nrelation = 'ancestors'\nstop_at = '(nonexistent_kind)'",
+            "stop_at:",
         ),
         (
             "capture = '_scope'\nquery = '(identifier)'\nexpect = 'exists'\nunwrap_singleton = ['block']",
@@ -1856,6 +1896,53 @@ fn branch_rules_share_filters_limits_and_suppression_identity() {
 }
 
 #[test]
+fn branch_waivers_leave_other_messages_at_the_same_location() {
+    let config = r#"
+[[suppression_dialects]]
+id = "migration"
+next_line = '^# waive (?<targets>.+)$'
+file = '^# waive-file (?<targets>.+)$'
+"#;
+    let rule = r#"
+id = "migration"
+message = "Review the migration."
+
+[[branches]]
+query = "((identifier) @finding (#eq? @finding \"change\"))"
+message = "Review the type change."
+[branches.suppressions]
+migration = ["type-change"]
+
+[[branches]]
+query = "((identifier) @finding (#eq? @finding \"change\"))"
+message = "Review the default."
+[branches.suppressions]
+migration = ["default"]
+"#;
+    let (root, strict) = project(config, &[rule]);
+    let (fast, problems) = Engine::load_fast(&root.join(".fino/config.toml")).unwrap();
+    assert!(problems.iter().all(|p| p.errors.is_empty()), "{problems:?}");
+    for engine in [&strict, &fast] {
+        let hits = lint(engine, "a.ex", "change\n# waive type-change\nchange\n").unwrap();
+        let actual: Vec<_> = hits
+            .iter()
+            .map(|hit| (hit.line, hit.message.as_str()))
+            .collect();
+        assert_eq!(
+            actual,
+            [
+                (1, "Review the default."),
+                (1, "Review the type change."),
+                (3, "Review the default.")
+            ]
+        );
+        let hits = lint(engine, "a.ex", "# waive-file default\nchange\n").unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].message, "Review the type change.");
+    }
+}
+
+#[test]
 fn branch_validation_rejects_mixed_matchers_and_cross_branch_bindings() {
     for (body, expected) in [
         (
@@ -1892,8 +1979,8 @@ fn branch_validation_rejects_mixed_matchers_and_cross_branch_bindings() {
             "branches[0]: conditions[0].capture",
         ),
         (
-            "[[branches]]\nquery = '(integer) @finding'\nmessage = 'ignored'",
-            "unknown field",
+            "[[branches]]\nquery = '(integer) @finding'\nmessage = '  '",
+            "message must not be blank",
         ),
     ] {
         let root = fixture();

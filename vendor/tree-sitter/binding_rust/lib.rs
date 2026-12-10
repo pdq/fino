@@ -2390,6 +2390,40 @@ impl Drop for LookaheadIterator {
     }
 }
 
+/// Immutable grammar analysis that can be shared by queries during compilation.
+pub struct QueryAnalysisIndex {
+    index: NonNull<ffi::TSQueryAnalysisIndex>,
+    language: Language,
+}
+
+// The native index is immutable after construction. Queries only borrow it
+// during compilation, and ownership keeps destruction exclusive.
+unsafe impl Send for QueryAnalysisIndex {}
+unsafe impl Sync for QueryAnalysisIndex {}
+
+impl QueryAnalysisIndex {
+    /// Returns an error for a language with an unsupported ABI version.
+    pub fn new(language: &Language) -> Result<Self, LanguageError> {
+        let index = unsafe { ffi::ts_query_analysis_index_new(language.0) };
+        Ok(Self {
+            index: NonNull::new(index).ok_or_else(|| LanguageError {
+                version: language.abi_version(),
+            })?,
+            language: language.clone(),
+        })
+    }
+
+    pub fn compile(&self, source: &str) -> Result<Query, QueryError> {
+        Query::new_internal(&self.language, source, Some(self.index))
+    }
+}
+
+impl Drop for QueryAnalysisIndex {
+    fn drop(&mut self) {
+        unsafe { ffi::ts_query_analysis_index_delete(self.index.as_ptr()) }
+    }
+}
+
 impl Query {
     /// Create a new query from a string containing one or more S-expression
     /// patterns.
@@ -2398,19 +2432,37 @@ impl Query {
     /// on syntax nodes parsed with that language. References to Queries can be
     /// shared between multiple threads.
     pub fn new(language: &Language, source: &str) -> Result<Self, QueryError> {
+        Self::new_internal(language, source, None)
+    }
+
+    fn new_internal(
+        language: &Language,
+        source: &str,
+        index: Option<NonNull<ffi::TSQueryAnalysisIndex>>,
+    ) -> Result<Self, QueryError> {
         let mut error_offset = 0u32;
         let mut error_type: ffi::TSQueryError = 0;
         let bytes = source.as_bytes();
 
         // Compile the query.
         let ptr = unsafe {
-            ffi::ts_query_new(
-                language.0,
-                bytes.as_ptr().cast::<c_char>(),
-                bytes.len() as u32,
-                core::ptr::addr_of_mut!(error_offset),
-                core::ptr::addr_of_mut!(error_type),
-            )
+            if let Some(index) = index {
+                ffi::ts_query_new_indexed(
+                    index.as_ptr(),
+                    bytes.as_ptr().cast::<c_char>(),
+                    bytes.len() as u32,
+                    core::ptr::addr_of_mut!(error_offset),
+                    core::ptr::addr_of_mut!(error_type),
+                )
+            } else {
+                ffi::ts_query_new(
+                    language.0,
+                    bytes.as_ptr().cast::<c_char>(),
+                    bytes.len() as u32,
+                    core::ptr::addr_of_mut!(error_offset),
+                    core::ptr::addr_of_mut!(error_type),
+                )
+            }
         };
 
         // On failure, build an error based on the error code and offset.

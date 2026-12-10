@@ -28,6 +28,10 @@ enum ConditionScope {
         unwrap: Vec<u16>,
         ignore: Vec<u16>,
     },
+    Ancestors {
+        min_matches: usize,
+        stop_at: Option<Arc<Query>>,
+    },
 }
 
 struct Stage {
@@ -202,14 +206,24 @@ pub(crate) fn compile(
                 return Err("min_matches: must be positive".into());
             }
             if spec.relation != QueryRelation::Children
-                && (spec.min_matches != 1
-                    || !spec.unwrap_singleton.is_empty()
+                && (!spec.unwrap_singleton.is_empty()
                     || spec
                         .ignore_children
                         .as_deref()
                         .is_some_and(|ignore| ignore != ["comment"]))
             {
                 return Err("child-only options require relation = \"children\"".into());
+            }
+            if spec.min_matches != 1
+                && !matches!(
+                    spec.relation,
+                    QueryRelation::Children | QueryRelation::Ancestors
+                )
+            {
+                return Err("min_matches requires relation = \"children\" or \"ancestors\"".into());
+            }
+            if spec.stop_at.is_some() && spec.relation != QueryRelation::Ancestors {
+                return Err("stop_at requires relation = \"ancestors\"".into());
             }
             let scope = match spec.relation {
                 QueryRelation::DescendantOrSelf => ConditionScope::DescendantOrSelf,
@@ -223,6 +237,15 @@ pub(crate) fn compile(
                             .unwrap_or(&["comment".into()]),
                         "ignore_children",
                     )?,
+                },
+                QueryRelation::Ancestors => ConditionScope::Ancestors {
+                    min_matches: spec.min_matches,
+                    stop_at: spec
+                        .stop_at
+                        .as_deref()
+                        .map(|text| rooted_query_with(text, compiler))
+                        .transpose()
+                        .map_err(|error| format!("stop_at: {error}"))?,
                 },
             };
             Ok(CompiledCondition {
@@ -492,9 +515,12 @@ impl<'tree> Binding<'tree> {
 }
 
 pub(crate) struct Evaluator<'tree> {
+    root: Node<'tree>,
+    parents: Option<HashMap<usize, Node<'tree>>>,
     cursor: Option<QueryCursor>,
     match_limit: u32,
     cache: HashMap<(usize, usize), bool>,
+    ancestor_roots: HashMap<(usize, usize), bool>,
     wrappers: HashMap<(usize, usize), Node<'tree>>,
     stages: HashMap<(usize, usize), Option<Vec<Node<'tree>>>>,
     remaining: usize,
@@ -503,11 +529,14 @@ pub(crate) struct Evaluator<'tree> {
 }
 
 impl<'tree> Evaluator<'tree> {
-    pub(crate) fn new(match_limit: u32) -> Self {
+    pub(crate) fn new(root: Node<'tree>, match_limit: u32) -> Self {
         Self {
+            root,
+            parents: None,
             cursor: None,
             match_limit,
             cache: HashMap::new(),
+            ancestor_roots: HashMap::new(),
             wrappers: HashMap::new(),
             stages: HashMap::new(),
             remaining: MAX_SCOPE_NODES,
@@ -530,6 +559,30 @@ impl<'tree> Evaluator<'tree> {
             .checked_sub(nodes)
             .ok_or("capture pipeline scope work limit exceeded")?;
         Ok(())
+    }
+
+    fn index_parents(&mut self) -> Result<()> {
+        let mut parents = HashMap::new();
+        let mut cursor = self.root.walk();
+        let mut path = Vec::new();
+        loop {
+            let current = cursor.node();
+            self.charge(1)?;
+            if let Some(&parent) = path.last() {
+                parents.insert(current.id(), parent);
+            }
+            if cursor.goto_first_child() {
+                path.push(current);
+                continue;
+            }
+            while !cursor.goto_next_sibling() {
+                if !cursor.goto_parent() {
+                    self.parents = Some(parents);
+                    return Ok(());
+                }
+                path.pop();
+            }
+        }
     }
 
     fn unwrap(
@@ -582,6 +635,16 @@ impl<'tree> Evaluator<'tree> {
         root_only: bool,
     ) -> Result<bool> {
         self.charge(node.descendant_count())?;
+        self.search_condition(query, node, text, root_only)
+    }
+
+    fn search_condition(
+        &mut self,
+        query: &Query,
+        node: Node<'tree>,
+        text: &[u8],
+        root_only: bool,
+    ) -> Result<bool> {
         self.prepare_cursor();
         let mut witness = false;
         Search {
@@ -599,6 +662,16 @@ impl<'tree> Evaluator<'tree> {
             },
         )
         .map_err(|error| format!("capture condition {error}"))?;
+        Ok(witness)
+    }
+
+    fn ancestor_matches(&mut self, query: &Query, node: Node<'tree>, text: &[u8]) -> Result<bool> {
+        let key = (std::ptr::from_ref(query) as usize, node.id());
+        if let Some(&witness) = self.ancestor_roots.get(&key) {
+            return Ok(witness);
+        }
+        let witness = self.search_condition(query, node, text, true)?;
+        self.ancestor_roots.insert(key, witness);
         Ok(witness)
     }
 
@@ -836,6 +909,39 @@ impl<'tree> Evaluator<'tree> {
                         }
                         count >= *min_matches
                     }
+                    ConditionScope::Ancestors {
+                        min_matches,
+                        stop_at,
+                    } => {
+                        let mut count = 0;
+                        // Walk the tree once per file, only when needed. Reuse
+                        // the index across captures to avoid repeated root scans.
+                        if self.parents.is_none() {
+                            self.index_parents()?;
+                        }
+                        let mut ancestor = node;
+                        while let Some(parent) = self
+                            .parents
+                            .as_ref()
+                            .and_then(|parents| parents.get(&ancestor.id()))
+                            .copied()
+                        {
+                            self.charge(1)?;
+                            if let Some(boundary) = stop_at
+                                && self.ancestor_matches(boundary, parent, text)?
+                            {
+                                break;
+                            }
+                            if self.ancestor_matches(&condition.query, parent, text)? {
+                                count += 1;
+                                if count >= *min_matches {
+                                    break;
+                                }
+                            }
+                            ancestor = parent;
+                        }
+                        count >= *min_matches
+                    }
                     ConditionScope::Root => {
                         self.condition_search(&condition.query, node, text, true)?
                     }
@@ -1001,7 +1107,7 @@ mod tests {
         let (outer, _) = crate::engine::compile_query("(identifier) @finding", true).unwrap();
         let mut matches = cursor.matches(&outer, tree.root_node(), text.as_bytes());
         let found = matches.next().unwrap();
-        let mut evaluator = Evaluator::new(16_384);
+        let mut evaluator = Evaluator::new(tree.root_node(), 16_384);
         evaluator.remaining = 0;
         evaluator.stage_remaining = 0;
         assert!(matches!(
@@ -1028,6 +1134,7 @@ mod tests {
             relation: QueryRelation::DescendantOrSelf,
             expect: QueryExpectation::Exists,
             min_matches: 1,
+            stop_at: None,
             unwrap_singleton: vec![],
             ignore_children: None,
         }];
@@ -1041,7 +1148,7 @@ mod tests {
             &QueryCompiler::default(),
         );
         assert!(errors.is_empty());
-        let mut evaluator = Evaluator::new(16_384);
+        let mut evaluator = Evaluator::new(tree.root_node(), 16_384);
         let mut matches = cursor.matches(&outer, tree.root_node(), text.as_bytes());
         let first = matches.next().unwrap();
         assert!(
@@ -1082,7 +1189,7 @@ mod tests {
             &QueryCompiler::default(),
         );
         assert!(errors.is_empty());
-        let mut evaluator = Evaluator::new(16_384);
+        let mut evaluator = Evaluator::new(tree.root_node(), 16_384);
         let mut matches = cursor.matches(&outer, tree.root_node(), text.as_bytes());
         let first = matches.next().unwrap();
         assert!(
@@ -1107,7 +1214,7 @@ mod tests {
                 .unwrap_err()
                 .contains("stage step limit exceeded")
         );
-        let mut exhausted = Evaluator::new(16_384);
+        let mut exhausted = Evaluator::new(tree.root_node(), 16_384);
         exhausted.remaining = 0;
         assert!(
             exhausted
