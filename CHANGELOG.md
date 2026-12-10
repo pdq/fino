@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.4.0](https://github.com/pdq/fino/compare/v0.3.0...v0.4.0) (2026-12-10)
+
+
+### Features
+
+* compare module paths [PLT-4541] ([#27](https://github.com/pdq/fino/issues/27)) ([810147d](https://github.com/pdq/fino/commit/810147db5ac38eb9e4233d36993c6db2f77aa9f3))
+* count query ancestors [PLT-4541] ([#26](https://github.com/pdq/fino/issues/26)) ([fc08214](https://github.com/pdq/fino/commit/fc082143d37225077f9129cf46c29b6d1c820976))
+* scope branch diagnostics [PLT-4541] ([#30](https://github.com/pdq/fino/issues/30)) ([c505e17](https://github.com/pdq/fino/commit/c505e170e1cec0235ea65a8f80617b3518a47d04))
+
+
+### Performance Improvements
+
+* share grammar analysis [PLT-4541] ([#31](https://github.com/pdq/fino/issues/31)) ([c323cac](https://github.com/pdq/fino/commit/c323cac9e4ff7e6f4811d5ce2093877f89289916))
+
 ## [0.3.0](https://github.com/pdq/fino/compare/v0.2.0...v0.3.0) (2026-12-08)
 
 
