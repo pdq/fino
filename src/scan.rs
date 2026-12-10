@@ -743,6 +743,7 @@ fn rule_hits(
     cursor: &mut QueryCursor,
     ctx: &mut FileCtx,
     shared: Option<Vec<Hit>>,
+    file: &str,
 ) -> std::result::Result<Vec<Hit>, String> {
     let mut hits = Vec::new();
     match &rule.matcher {
@@ -882,6 +883,13 @@ fn rule_hits(
     let identity = |h: &Hit| (h.start, h.end, rule.message_for(h.message_branch));
     hits.sort_by_key(identity);
     hits.dedup_by_key(|hit| identity(hit));
+    if let Some(module_path) = &rule.module_path {
+        hits.retain(|h| {
+            ctx.text
+                .get(h.start..h.end)
+                .is_some_and(|name| module_path.mismatch(name, file))
+        });
+    }
     if !hits.is_empty()
         && let Some(query) = &rule.only_inside
     {
@@ -1202,6 +1210,7 @@ pub(crate) fn source(
                 .get_mut(position)
                 .and_then(Option::take)
                 .or_else(|| index.and_then(|i| shared.remove(&i))),
+            file,
         )
         .map_err(fail)?;
         if let Some(index) = index {

@@ -911,6 +911,72 @@ expect = "exists"
 }
 
 #[test]
+fn module_path_checks_relative_source_paths_after_query_matching() {
+    let rule = r#"
+id = "module-filename"
+message = "Match the source path."
+query = '((source (call target: (identifier) @_name (arguments . (alias) @finding))) (#any-of? @_name "defmodule" "defprotocol"))'
+
+[module_path]
+umbrella_dir = "apps"
+allow_repeated_basename = true
+acronyms = { GraphQL = "graphql" }
+"#;
+    let (root, strict) = project("", &[rule]);
+    let (fast, problems) = Engine::load_fast(&root.join(".fino/config.toml")).unwrap();
+    assert!(problems.iter().all(|p| p.errors.is_empty()), "{problems:?}");
+    for engine in [&strict, &fast] {
+        for name in ["Elixir.Shop.Cart", "Elixir . Shop.Cart"] {
+            let code = format!("defmodule {name}, do: :ok");
+            assert!(lint(engine, "lib/shop/cart.ex", &code).unwrap().is_empty());
+        }
+        let module = "defmodule Shop.GraphQL do\n defmodule Helper, do: :ok\nend";
+        for path in [
+            "lib/shop/graphql.ex",
+            "apps/store/lib/shop/graphql.ex",
+            "lib/shop/graphql/graphql.ex",
+        ] {
+            assert!(lint(engine, path, module).unwrap().is_empty(), "{path}");
+        }
+        let wrong_path = lint(engine, "lib/wrong/graphql.ex", module).unwrap();
+        assert_eq!(wrong_path.len(), 1);
+        assert_eq!(wrong_path[0].line, 1);
+        let test = "defmodule Shop.HTTPClientTest, do: :ok";
+        assert!(
+            lint(engine, "test/shop/http_client/http_client_test.exs", test)
+                .unwrap()
+                .is_empty()
+        );
+        let underscored = "defmodule Shop.My_Test, do: :ok";
+        assert!(
+            lint(engine, "lib/shop/my__test.ex", underscored)
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
+#[test]
+fn module_path_rejects_elixir_shaped_patterns() {
+    let root = fixture();
+    fs::create_dir_all(&root).unwrap();
+    let path = root.join("pattern.toml");
+    fs::write(
+        &path,
+        "id = 'pattern'\nmessage = 'm'\npattern = 'foo(X)'\n[module_path]\n",
+    )
+    .unwrap();
+    let (rule, problems) = compile_rule(&path);
+    assert!(rule.is_none());
+    assert!(
+        problems
+            .errors
+            .iter()
+            .any(|error| error.contains("module_path requires query or branches"))
+    );
+}
+
+#[test]
 fn counts_matching_ancestors_up_to_a_scope_boundary() {
     let rule = r#"
 id = "nested"

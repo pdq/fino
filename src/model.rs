@@ -124,6 +124,11 @@ pub struct RuleFile {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub path_only: bool,
 
+    /// For a syntax query: report captured Elixir module names that do not
+    /// match the source path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module_path: Option<crate::module_path::ModulePath>,
+
     /// For `regex`: an optional fast regex (no look-around) checked on the raw, unmasked line
     /// (`scope = "line"`) or file before masking and `regex` run. Purely an optimization:
     /// it must match the raw text whenever `regex` matches the masked text.
