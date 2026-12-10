@@ -112,8 +112,8 @@ pub struct RuleFile {
     /// Optional syntax constraints on named pattern captures.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub r#where: std::collections::BTreeMap<String, PatternCaptureKind>,
-    /// Alternative query pipelines for one logical rule. Findings at the same
-    /// source range are reported once, even when several branches match.
+    /// Alternative query pipelines for one logical rule. Findings with the same
+    /// source range and message are reported once when several branches match.
     /// Cannot be combined with top-level query, stages, conditions or comparisons.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub branches: Vec<QueryBranch>,
@@ -331,6 +331,12 @@ pub struct QueryBranch {
     pub conditions: Vec<QueryCondition>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub comparisons: Vec<BindingComparison>,
+    /// Suppression targets that apply only to findings produced by this branch.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub suppressions: std::collections::BTreeMap<String, Vec<String>>,
+    /// Override the rule's error message for this branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
 }
 
 /// A query evaluated inside exactly one captured node, without exporting captures.
@@ -342,13 +348,16 @@ pub struct QueryCondition {
     /// Tree-sitter-recognized single-root patterns; no @finding capture is required.
     /// Optimized wildcard-parent roots with children are unsupported; name the parent kind.
     pub query: String,
-    /// Search the capture and its descendants (default), its root only, or each immediate named child.
+    /// Search the capture's subtree (default), its root, its children, or its ancestors.
     #[serde(default)]
     pub relation: QueryRelation,
-    /// Minimum matching direct children; only meaningful for the children relation.
+    /// Minimum matching nodes for the children and ancestors relations.
     #[serde(default = "default_min_matches")]
     #[schemars(range(min = 1))]
     pub min_matches: usize,
+    /// Stop before an ancestor whose root matches this query. Ancestors only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_at: Option<String>,
     /// Singleton wrapper kinds to remove from each child root.
     #[serde(default)]
     pub unwrap_singleton: Vec<String>,
@@ -370,6 +379,7 @@ pub enum QueryRelation {
     DescendantOrSelf,
     Root,
     Children,
+    Ancestors,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, JsonSchema)]

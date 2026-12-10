@@ -1472,8 +1472,58 @@ static void ts_query__perform_analysis(
   }
 }
 
-static bool ts_query__analyze_patterns(TSQuery *self, unsigned *error_offset) {
-  Array(uint16_t) non_rooted_pattern_start_steps = array_new();
+static void ts_query__build_subgraphs(const TSLanguage *, AnalysisSubgraphArray *);
+typedef Array(uint16_t) PatternIndexArray;
+typedef Array(uint32_t) StepIndexArray;
+static bool ts_query__analyze_subgraphs(
+  TSQuery *, unsigned *, AnalysisSubgraphArray, PatternIndexArray, StepIndexArray, bool
+);
+
+struct TSQueryAnalysisIndex {
+  const TSLanguage *language;
+  AnalysisSubgraphArray subgraphs;
+};
+
+static void ts_query__delete_subgraphs(AnalysisSubgraphArray *subgraphs) {
+  for (unsigned i = 0; i < subgraphs->size; i++) {
+    AnalysisSubgraph *graph = array_get(subgraphs, i);
+    array_delete(&graph->start_states);
+    array_delete(&graph->nodes);
+  }
+  array_delete(subgraphs);
+}
+
+TSQueryAnalysisIndex *ts_query_analysis_index_new(const TSLanguage *language) {
+  if (
+    !language ||
+    language->abi_version > TREE_SITTER_LANGUAGE_VERSION ||
+    language->abi_version < TREE_SITTER_MIN_COMPATIBLE_LANGUAGE_VERSION
+  ) return NULL;
+  TSQueryAnalysisIndex *index = ts_malloc(sizeof(TSQueryAnalysisIndex));
+  *index = (TSQueryAnalysisIndex) {
+    .language = ts_language_copy(language),
+    .subgraphs = array_new(),
+  };
+  const uint32_t count = ts_language_symbol_count(language);
+  for (uint32_t symbol = 0; symbol < count; symbol++) {
+    array_push(&index->subgraphs, ((AnalysisSubgraph) { .symbol = (TSSymbol)symbol }));
+  }
+  ts_query__build_subgraphs(language, &index->subgraphs);
+  return index;
+}
+
+void ts_query_analysis_index_delete(TSQueryAnalysisIndex *index) {
+  ts_query__delete_subgraphs(&index->subgraphs);
+  ts_language_delete(index->language);
+  ts_free(index);
+}
+
+static bool ts_query__analyze_patterns(
+  TSQuery *self,
+  unsigned *error_offset,
+  const TSQueryAnalysisIndex *index
+) {
+  PatternIndexArray non_rooted_pattern_start_steps = array_new();
   for (unsigned i = 0; i < self->pattern_map.size; i++) {
     PatternEntry *pattern = array_get(&self->pattern_map, i);
     if (!pattern->is_rooted) {
@@ -1487,7 +1537,7 @@ static bool ts_query__analyze_patterns(TSQuery *self, unsigned *error_offset) {
   // Walk forward through all of the steps in the query, computing some
   // basic information about each step. Mark all of the steps that contain
   // captures, and record the indices of all of the steps that have child steps.
-  Array(uint32_t) parent_step_indices = array_new();
+  StepIndexArray parent_step_indices = array_new();
   for (unsigned i = 0; i < self->steps.size; i++) {
     QueryStep *step = array_get(&self->steps, i);
     if (step->depth == PATTERN_DONE_MARKER) {
@@ -1529,29 +1579,56 @@ static bool ts_query__analyze_patterns(TSQuery *self, unsigned *error_offset) {
   // one of the parent nodes, such that their children appear to belong to the
   // parent.
   AnalysisSubgraphArray subgraphs = array_new();
+  bool needs_subgraphs = parent_step_indices.size > 0 || non_rooted_pattern_start_steps.size > 0;
   for (unsigned i = 0; i < parent_step_indices.size; i++) {
     uint32_t parent_step_index = *array_get(&parent_step_indices, i);
     TSSymbol parent_symbol = array_get(&self->steps, parent_step_index)->symbol;
     AnalysisSubgraph subgraph = { .symbol = parent_symbol };
     array_insert_sorted_by(&subgraphs, .symbol, subgraph);
   }
-  for (TSSymbol sym = (uint16_t)self->language->token_count; sym < (uint16_t)self->language->symbol_count; sym++) {
-    if (!ts_language_symbol_metadata(self->language, sym).visible) {
-      AnalysisSubgraph subgraph = { .symbol = sym };
-      array_insert_sorted_by(&subgraphs, .symbol, subgraph);
+  if (needs_subgraphs) {
+    for (TSSymbol sym = (uint16_t)self->language->token_count; sym < (uint16_t)self->language->symbol_count; sym++) {
+      if (!ts_language_symbol_metadata(self->language, sym).visible) {
+        AnalysisSubgraph subgraph = { .symbol = sym };
+        array_insert_sorted_by(&subgraphs, .symbol, subgraph);
+      }
+    }
+
+    if (index) {
+      // Use the same graph subset as an independent query. The index owns the buffers.
+      for (unsigned i = 0; i < subgraphs.size;) {
+        AnalysisSubgraph *graph = array_get(&subgraphs, i);
+        unsigned position, exists;
+        array_search_sorted_by(&index->subgraphs, .symbol, graph->symbol, &position, &exists);
+        if (exists) {
+          *graph = *array_get(&index->subgraphs, position);
+          i++;
+        } else {
+          array_erase(&subgraphs, i);
+        }
+      }
+    } else {
+      ts_query__build_subgraphs(self->language, &subgraphs);
     }
   }
 
+  return ts_query__analyze_subgraphs(
+    self, error_offset, subgraphs, non_rooted_pattern_start_steps, parent_step_indices, index == NULL
+  );
+}
+
+static void ts_query__build_subgraphs(const TSLanguage *language, AnalysisSubgraphArray *graphs) {
+  AnalysisSubgraphArray subgraphs = *graphs;
   // Scan the parse table to find the data needed to populate these subgraphs.
   // Collect three things during this scan:
   //   1) All of the parse states where one of these symbols can start.
   //   2) All of the parse states where one of these symbols can end, along
   //      with information about the node that would be created.
   //   3) A list of predecessor states for each state.
-  StatePredecessorMap predecessor_map = state_predecessor_map_new(self->language);
-  for (TSStateId state = 1; state < (uint16_t)self->language->state_count; state++) {
+  StatePredecessorMap predecessor_map = state_predecessor_map_new(language);
+  for (TSStateId state = 1; state < (uint16_t)language->state_count; state++) {
     unsigned subgraph_index, exists;
-    LookaheadIterator lookahead_iterator = ts_language_lookaheads(self->language, state);
+    LookaheadIterator lookahead_iterator = ts_language_lookaheads(language, state);
     while (ts_lookahead_iterator__next(&lookahead_iterator)) {
       if (lookahead_iterator.action_count) {
         for (unsigned i = 0; i < lookahead_iterator.action_count; i++) {
@@ -1559,7 +1636,7 @@ static bool ts_query__analyze_patterns(TSQuery *self, unsigned *error_offset) {
           if (action->type == TSParseActionTypeReduce) {
             const TSSymbol *aliases, *aliases_end;
             ts_language_aliases_for_symbol(
-              self->language,
+              language,
               action->reduce.symbol,
               &aliases,
               &aliases_end
@@ -1593,10 +1670,10 @@ static bool ts_query__analyze_patterns(TSQuery *self, unsigned *error_offset) {
         if (lookahead_iterator.next_state != state) {
           state_predecessor_map_add(&predecessor_map, lookahead_iterator.next_state, state);
         }
-        if (ts_language_state_is_primary(self->language, state)) {
+        if (ts_language_state_is_primary(language, state)) {
           const TSSymbol *aliases, *aliases_end;
           ts_language_aliases_for_symbol(
-            self->language,
+            language,
             lookahead_iterator.symbol,
             &aliases,
             &aliases_end
@@ -1669,7 +1746,7 @@ static bool ts_query__analyze_patterns(TSQuery *self, unsigned *error_offset) {
     printf("\nSubgraphs:\n");
     for (unsigned i = 0; i < subgraphs.size; i++) {
       AnalysisSubgraph *subgraph = array_get(&subgraphs, i);
-      printf("  %u, %s:\n", subgraph->symbol, ts_language_symbol_name(self->language, subgraph->symbol));
+      printf("  %u, %s:\n", subgraph->symbol, ts_language_symbol_name(language, subgraph->symbol));
       for (unsigned j = 0; j < subgraph->start_states.size; j++) {
         printf(
           "    {state: %u}\n",
@@ -1686,7 +1763,19 @@ static bool ts_query__analyze_patterns(TSQuery *self, unsigned *error_offset) {
       printf("\n");
     }
   #endif
+  array_delete(&next_nodes);
+  state_predecessor_map_delete(&predecessor_map);
+  *graphs = subgraphs;
+}
 
+static bool ts_query__analyze_subgraphs(
+  TSQuery *self,
+  unsigned *error_offset,
+  AnalysisSubgraphArray subgraphs,
+  PatternIndexArray non_rooted_pattern_start_steps,
+  StepIndexArray parent_step_indices,
+  bool owns_graphs
+) {
   // For each non-terminal pattern, determine if the pattern can successfully match,
   // and identify all of the possible children within the pattern where matching could fail.
   bool all_patterns_are_valid = true;
@@ -1955,17 +2044,15 @@ static bool ts_query__analyze_patterns(TSQuery *self, unsigned *error_offset) {
   #endif
 
   // Cleanup
-  for (unsigned i = 0; i < subgraphs.size; i++) {
-    array_delete(&array_get(&subgraphs, i)->start_states);
-    array_delete(&array_get(&subgraphs, i)->nodes);
+  if (owns_graphs) {
+    ts_query__delete_subgraphs(&subgraphs);
+  } else {
+    array_delete(&subgraphs);
   }
-  array_delete(&subgraphs);
   query_analysis__delete(&analysis);
-  array_delete(&next_nodes);
   array_delete(&non_rooted_pattern_start_steps);
   array_delete(&parent_step_indices);
   array_delete(&predicate_capture_ids);
-  state_predecessor_map_delete(&predecessor_map);
 
   return all_patterns_are_valid;
 }
@@ -2774,12 +2861,13 @@ static TSQueryError ts_query__parse_pattern(
   return 0;
 }
 
-TSQuery *ts_query_new(
+static TSQuery *ts_query_new_internal(
   const TSLanguage *language,
   const char *source,
   uint32_t source_len,
   uint32_t *error_offset,
-  TSQueryError *error_type
+  TSQueryError *error_type,
+  const TSQueryAnalysisIndex *index
 ) {
   if (
     !language ||
@@ -2899,7 +2987,7 @@ TSQuery *ts_query_new(
     }
   }
 
-  if (!ts_query__analyze_patterns(self, error_offset)) {
+  if (!ts_query__analyze_patterns(self, error_offset, index)) {
     *error_type = TSQueryErrorStructure;
     ts_query_delete(self);
     return NULL;
@@ -2907,6 +2995,26 @@ TSQuery *ts_query_new(
 
   array_delete(&self->string_buffer);
   return self;
+}
+
+TSQuery *ts_query_new(
+  const TSLanguage *language,
+  const char *source,
+  uint32_t source_len,
+  uint32_t *error_offset,
+  TSQueryError *error_type
+) {
+  return ts_query_new_internal(language, source, source_len, error_offset, error_type, NULL);
+}
+
+TSQuery *ts_query_new_indexed(
+  const TSQueryAnalysisIndex *index,
+  const char *source,
+  uint32_t source_len,
+  uint32_t *error_offset,
+  TSQueryError *error_type
+) {
+  return ts_query_new_internal(index->language, source, source_len, error_offset, error_type, index);
 }
 
 void ts_query_delete(TSQuery *self) {
