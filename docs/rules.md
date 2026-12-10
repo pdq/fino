@@ -8,6 +8,17 @@ for project setup.
 For the experimental Elixir-shaped authoring layer, see
 [patterns](patterns.md). Raw queries remain available for advanced cases.
 
+## Static SQL predicates
+
+Use `#sql-create-table-missing-column? @sql "column_name"` to check whether a
+literal string or `~s`/`~S` sigil contains a PostgreSQL `CREATE TABLE` without
+the named column. It checks each statement and ignores SQL comments and
+quoted values. The predicate does not resolve interpolation, variables, or
+database state. It checks explicit column lists; it does not infer columns
+from an inherited table or a query. Pass the exact stored column name: bare
+SQL identifiers fold to lowercase, while double-quoted identifiers preserve
+case. Unicode escape identifiers (`U&"..."`) are outside this check's scope.
+
 ## Author and verify
 
 1. State what should fail and the closest case that should pass.
