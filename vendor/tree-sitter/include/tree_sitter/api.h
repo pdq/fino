@@ -917,6 +917,23 @@ TSQuery *ts_query_new(
   TSQueryError *error_type
 );
 
+typedef struct TSQueryAnalysisIndex TSQueryAnalysisIndex;
+
+/**
+ * Prepare an immutable grammar index for compiling multiple queries. The index
+ * can be used by several threads and must outlive those compilation calls.
+ * Compiled queries do not borrow the index. An incompatible language returns NULL.
+ */
+TSQueryAnalysisIndex *ts_query_analysis_index_new(const TSLanguage *);
+void ts_query_analysis_index_delete(TSQueryAnalysisIndex *);
+TSQuery *ts_query_new_indexed(
+  const TSQueryAnalysisIndex *,
+  const char *,
+  uint32_t,
+  uint32_t *,
+  TSQueryError *
+);
+
 /**
  * Delete a query, freeing all of the memory that it used.
  */

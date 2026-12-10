@@ -2,7 +2,7 @@
 use crate::Result;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
-use tree_sitter::Query;
+use tree_sitter::{Query, QueryAnalysisIndex};
 
 type Compiled = Result<Arc<Query>>;
 
@@ -11,12 +11,20 @@ type Compiled = Result<Arc<Query>>;
 /// each matcher retains only the compiled queries it actually uses.
 #[derive(Default)]
 pub(crate) struct QueryCompiler {
+    grammar: Option<OnceLock<std::result::Result<QueryAnalysisIndex, tree_sitter::LanguageError>>>,
     queries: Mutex<HashMap<String, Arc<OnceLock<Compiled>>>>,
     #[cfg(test)]
     compilations: std::sync::atomic::AtomicUsize,
 }
 
 impl QueryCompiler {
+    pub(crate) fn with_shared_grammar() -> Self {
+        Self {
+            grammar: Some(OnceLock::new()),
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn compile(&self, text: &str, finding: bool) -> Result<(Arc<Query>, Option<u32>)> {
         let entry = {
             let mut queries = self
@@ -36,7 +44,17 @@ impl QueryCompiler {
                 #[cfg(test)]
                 self.compilations
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                compile(text).map(Arc::new)
+                let language = crate::engine::language();
+                let query = match &self.grammar {
+                    Some(grammar) => grammar
+                        .get_or_init(|| QueryAnalysisIndex::new(&language))
+                        .as_ref()
+                        .map_err(ToString::to_string)?
+                        .compile(text),
+                    None => Query::new(&language, text),
+                };
+                let query = query.map_err(|e| format!("invalid query: {e}"))?;
+                validate(query).map(Arc::new)
             })
             .clone()?;
         let capture = query.capture_index_for_name("finding");
@@ -48,9 +66,7 @@ impl QueryCompiler {
     }
 }
 
-fn compile(text: &str) -> Result<Query> {
-    let query =
-        Query::new(&crate::engine::language(), text).map_err(|e| format!("invalid query: {e}"))?;
+fn validate(query: Query) -> Result<Query> {
     for index in 0..query.pattern_count() {
         if !query.property_settings(index).is_empty()
             || !query.property_predicates(index).is_empty()
@@ -105,8 +121,48 @@ mod tests {
     use std::sync::atomic::Ordering::Relaxed;
 
     #[test]
+    fn grammar_index_preserves_standalone_query_analysis() {
+        let language = crate::engine::language();
+        let index = QueryAnalysisIndex::new(&language).unwrap();
+        for source in [
+            "(identifier) @finding",
+            "(call target: (identifier) @name (arguments)) @finding",
+            "((identifier) @left . (identifier) @right)",
+            "(identifier (call)) @impossible",
+            "(not_an_elixir_node)",
+        ] {
+            let expected = Query::new(&language, source);
+            let actual = index.compile(source);
+            match (expected, actual) {
+                (Ok(expected), Ok(actual)) => {
+                    assert_eq!(expected.pattern_count(), actual.pattern_count(), "{source}");
+                    assert_eq!(expected.capture_names(), actual.capture_names(), "{source}");
+                    for pattern in 0..expected.pattern_count() {
+                        assert_eq!(
+                            expected.is_pattern_non_local(pattern),
+                            actual.is_pattern_non_local(pattern),
+                            "{source}"
+                        );
+                    }
+                    for byte in 0..source.len() {
+                        assert_eq!(
+                            expected.is_pattern_guaranteed_at_step(byte),
+                            actual.is_pattern_guaranteed_at_step(byte),
+                            "{source} at byte {byte}"
+                        );
+                    }
+                }
+                (Err(expected), Err(actual)) => {
+                    assert_eq!(expected, actual, "{source}");
+                }
+                _ => panic!("standalone and indexed compilation disagree for {source}"),
+            }
+        }
+    }
+
+    #[test]
     fn parallel_requests_share_one_compilation_and_release_with_the_engine() {
-        let compiler = QueryCompiler::default();
+        let compiler = QueryCompiler::with_shared_grammar();
         let queries: Vec<_> = (0..64)
             .into_par_iter()
             .map(|_| compiler.compile("(identifier) @finding", true).unwrap().0)
