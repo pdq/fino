@@ -27,6 +27,37 @@ a literal map or list of key-value pairs, including a quoted key. A capture
 may also be an argument list containing just that map or list. The predicate
 does not check nested maps or evaluate the option value.
 
+## Static SQL predicates
+
+Use `#sql-create-table-missing-column? @sql "column_name"` to check whether a
+literal string or `~s`/`~S` sigil contains a PostgreSQL `CREATE TABLE` without
+the named column. It checks each statement and ignores SQL comments and
+quoted values. The predicate does not resolve interpolation, variables, or
+database state. It checks explicit column lists; it does not infer columns
+from an inherited table or a query. Pass the exact stored column name: bare
+SQL identifiers fold to lowercase, while double-quoted identifiers preserve
+case. Unicode escape identifiers (`U&"..."`) are outside this check's scope.
+
+## Module names and source paths
+
+Use `[module_path]` with a query that captures an Elixir module alias as
+`@finding`. The filter reports captures whose snake-case components do not match
+the file path below its source directory (`lib`, `test`, and so on). The query
+chooses which declarations to check; `include` and `exclude` select the files.
+
+```toml
+[module_path]
+umbrella_dir = "apps"
+allow_repeated_basename = true
+acronyms = { GraphQL = "graphql" }
+```
+
+All settings are optional. `umbrella_dir` treats the application name and its
+source directory as path prefixes. `allow_repeated_basename` also accepts
+context files such as `lib/shop/cart/cart.ex` for `Shop.Cart`. `acronyms`
+defines string replacements before case conversion. Dynamic module names are
+not evaluated.
+
 ## Author and verify
 
 1. State what should fail and the closest case that should pass.

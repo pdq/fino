@@ -51,6 +51,7 @@ pub struct Rule {
     pub(crate) query_text: Option<String>,
     pub(crate) prefilter: Option<regex::Regex>,
     pub(crate) match_length: Option<crate::text_length::CompiledTextLength>,
+    pub(crate) module_path: Option<crate::module_path::ModulePath>,
     pub(crate) scope: Scope,
     pub(crate) masks: Vec<MaskLayer>,
     pub(crate) skip_lines: Option<Cond>,
@@ -332,6 +333,16 @@ fn compile_spec(
         });
     }
     let mut branches = Vec::new();
+    if let Some(module_path) = &spec.module_path {
+        if spec.pattern.is_some() || (spec.query.is_none() && spec.branches.is_empty()) {
+            errors.push("module_path requires query or branches".into());
+        }
+        if !module_path.valid() {
+            errors.push(
+                "module_path acronyms and umbrella_dir must be nonempty path components".into(),
+            );
+        }
+    }
     let mut query_text = if pattern.is_some() {
         None
     } else {
@@ -581,6 +592,7 @@ fn compile_spec(
         query_text,
         prefilter,
         match_length,
+        module_path: spec.module_path,
         scope: spec.scope,
         masks,
         skip_lines,
