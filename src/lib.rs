@@ -13,6 +13,7 @@ mod query_conditions;
 mod result_usage;
 mod scan;
 mod snapshot;
+mod sql;
 mod testing;
 pub mod text_length;
 mod tree;

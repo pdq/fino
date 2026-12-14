@@ -3,11 +3,15 @@ use std::borrow::Cow;
 use tree_sitter::Node;
 use unicode_normalization::UnicodeNormalization;
 
-pub(crate) const PREDICATES: [&str; 4] = ["name-eq?", "name-any-of?", "atom-eq?", "atom-any-of?"];
+pub(crate) const PREDICATES: [&str; 5] = [
+    "name-eq?",
+    "name-any-of?",
+    "atom-eq?",
+    "atom-any-of?",
+    "sql-create-table-missing-column?",
+];
 
-/// Names are identifiers or quoted remote-call names. Atoms are a distinct
-/// category: a string containing "false" must not be treated as the atom false.
-pub(crate) fn value<'a>(mut node: Node, source: &'a [u8], atom: bool) -> Option<Cow<'a, str>> {
+fn unwrap_singleton(mut node: Node) -> Option<Node> {
     while node.kind() == "block" {
         let mut cursor = node.walk();
         let mut children = node
@@ -19,6 +23,13 @@ pub(crate) fn value<'a>(mut node: Node, source: &'a [u8], atom: bool) -> Option<
         }
         node = first;
     }
+    Some(node)
+}
+
+/// Names are identifiers or quoted remote-call names. Atoms are a distinct
+/// category: a string containing "false" must not be treated as the atom false.
+pub(crate) fn value<'a>(node: Node, source: &'a [u8], atom: bool) -> Option<Cow<'a, str>> {
+    let node = unwrap_singleton(node)?;
     let text = std::str::from_utf8(source.get(node.byte_range())?).ok()?;
     // Elixir normalizes unquoted identifiers and atoms to NFC; quoted
     // atoms keep their written form.
@@ -139,12 +150,89 @@ fn matches(
     source: &[u8],
     expected: &[tree_sitter::QueryPredicateArg],
 ) -> bool {
+    if operator == "sql-create-table-missing-column?" {
+        let [tree_sitter::QueryPredicateArg::String(column)] = expected else {
+            return false;
+        };
+        return static_sql(node, source)
+            .is_some_and(|sql| crate::sql::creates_table_without_column(&sql, column));
+    }
     let Some(value) = value(node, source, operator.starts_with("atom-")) else {
         return false;
     };
     expected.iter().any(|arg| {
         matches!(arg, tree_sitter::QueryPredicateArg::String(text) if text.as_ref() == value.as_ref())
     })
+}
+
+fn static_sql<'a>(node: Node, source: &'a [u8]) -> Option<Cow<'a, str>> {
+    let node = unwrap_singleton(node)?;
+    let raw = match node.kind() {
+        "string" => false,
+        "sigil" => {
+            let mut cursor = node.walk();
+            let name = node
+                .named_children(&mut cursor)
+                .find(|n| n.kind() == "sigil_name")?;
+            match source.get(name.byte_range())? {
+                b"s" => false,
+                b"S" => true,
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    let mut cursor = node.walk();
+    if node
+        .named_children(&mut cursor)
+        .any(|child| matches!(child.kind(), "interpolation" | "sigil_modifiers"))
+    {
+        return None;
+    }
+    let start = node.child_by_field_name("quoted_start")?.end_byte();
+    let closing = node.child_by_field_name("quoted_end")?;
+    let end = closing.start_byte();
+    let text = std::str::from_utf8(source.get(start..end)?).ok()?;
+    let delimiter = closing.utf8_text(source).ok()?;
+    let text = if matches!(delimiter, "\"\"\"" | "'''") {
+        heredoc_contents(text)?
+    } else {
+        Cow::Borrowed(text)
+    };
+    if raw {
+        let escaped = format!("\\{delimiter}");
+        if text.contains(&escaped) {
+            Some(Cow::Owned(text.replace(&escaped, delimiter)))
+        } else {
+            Some(text)
+        }
+    } else {
+        match text {
+            Cow::Borrowed(text) => decode(text),
+            Cow::Owned(text) => decode(&text).map(|decoded| Cow::Owned(decoded.into_owned())),
+        }
+    }
+}
+
+fn heredoc_contents(text: &str) -> Option<Cow<'_, str>> {
+    let (_, body) = text.split_once('\n')?;
+    let indentation = body.rsplit('\n').next()?.len();
+    if indentation == 0 {
+        return Some(Cow::Borrowed(body));
+    }
+    let body = &body[..body.len() - indentation];
+    let contents = body
+        .split_inclusive('\n')
+        .map(|line| {
+            let prefix = line
+                .bytes()
+                .take(indentation)
+                .take_while(|b| matches!(b, b' ' | b'\t'))
+                .count();
+            &line[prefix..]
+        })
+        .collect();
+    Some(Cow::Owned(contents))
 }
 
 /// Shared predicate semantics. Scoped queries supply bounded accounting; the
