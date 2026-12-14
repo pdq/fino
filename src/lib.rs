@@ -5,6 +5,7 @@ mod engine;
 mod literal;
 mod mask;
 pub mod model;
+mod module_path;
 mod pattern;
 mod pattern_routes;
 mod query_cache;
