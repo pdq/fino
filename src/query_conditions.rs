@@ -32,6 +32,10 @@ enum ConditionScope {
         min_matches: usize,
         stop_at: Option<Arc<Query>>,
     },
+    PrecedingSiblings {
+        min_matches: usize,
+        stop_at: Option<Arc<Query>>,
+    },
 }
 
 struct Stage {
@@ -217,14 +221,31 @@ pub(crate) fn compile(
             if spec.min_matches != 1
                 && !matches!(
                     spec.relation,
-                    QueryRelation::Children | QueryRelation::Ancestors
+                    QueryRelation::Children
+                        | QueryRelation::Ancestors
+                        | QueryRelation::PrecedingSiblings
                 )
             {
-                return Err("min_matches requires relation = \"children\" or \"ancestors\"".into());
+                return Err(
+                    "min_matches requires relation = \"children\", \"ancestors\", or \"preceding-siblings\"".into(),
+                );
             }
-            if spec.stop_at.is_some() && spec.relation != QueryRelation::Ancestors {
-                return Err("stop_at requires relation = \"ancestors\"".into());
+            if spec.stop_at.is_some()
+                && !matches!(
+                    spec.relation,
+                    QueryRelation::Ancestors | QueryRelation::PrecedingSiblings
+                )
+            {
+                return Err(
+                    "stop_at requires relation = \"ancestors\" or \"preceding-siblings\"".into(),
+                );
             }
+            let stop_at = spec
+                .stop_at
+                .as_deref()
+                .map(|text| rooted_query_with(text, compiler))
+                .transpose()
+                .map_err(|error| format!("stop_at: {error}"))?;
             let scope = match spec.relation {
                 QueryRelation::DescendantOrSelf => ConditionScope::DescendantOrSelf,
                 QueryRelation::Root => ConditionScope::Root,
@@ -240,12 +261,11 @@ pub(crate) fn compile(
                 },
                 QueryRelation::Ancestors => ConditionScope::Ancestors {
                     min_matches: spec.min_matches,
-                    stop_at: spec
-                        .stop_at
-                        .as_deref()
-                        .map(|text| rooted_query_with(text, compiler))
-                        .transpose()
-                        .map_err(|error| format!("stop_at: {error}"))?,
+                    stop_at,
+                },
+                QueryRelation::PrecedingSiblings => ConditionScope::PrecedingSiblings {
+                    min_matches: spec.min_matches,
+                    stop_at,
                 },
             };
             Ok(CompiledCondition {
@@ -528,10 +548,11 @@ impl<'tree> Binding<'tree> {
 pub(crate) struct Evaluator<'tree> {
     root: Node<'tree>,
     parents: Option<HashMap<usize, Node<'tree>>>,
+    previous_siblings: HashMap<usize, Option<Node<'tree>>>,
     cursor: Option<QueryCursor>,
     match_limit: u32,
     cache: HashMap<(usize, usize), bool>,
-    ancestor_roots: HashMap<(usize, usize), bool>,
+    scoped_roots: HashMap<(usize, usize), bool>,
     wrappers: HashMap<(usize, usize), Node<'tree>>,
     stages: HashMap<(usize, usize), Option<Vec<Node<'tree>>>>,
     remaining: usize,
@@ -544,10 +565,11 @@ impl<'tree> Evaluator<'tree> {
         Self {
             root,
             parents: None,
+            previous_siblings: HashMap::new(),
             cursor: None,
             match_limit,
             cache: HashMap::new(),
-            ancestor_roots: HashMap::new(),
+            scoped_roots: HashMap::new(),
             wrappers: HashMap::new(),
             stages: HashMap::new(),
             remaining: MAX_SCOPE_NODES,
@@ -676,14 +698,39 @@ impl<'tree> Evaluator<'tree> {
         Ok(witness)
     }
 
-    fn ancestor_matches(&mut self, query: &Query, node: Node<'tree>, text: &[u8]) -> Result<bool> {
+    fn scoped_root_matches(
+        &mut self,
+        query: &Query,
+        node: Node<'tree>,
+        text: &[u8],
+    ) -> Result<bool> {
         let key = (std::ptr::from_ref(query) as usize, node.id());
-        if let Some(&witness) = self.ancestor_roots.get(&key) {
+        if let Some(&witness) = self.scoped_roots.get(&key) {
             return Ok(witness);
         }
         let witness = self.search_condition(query, node, text, true)?;
-        self.ancestor_roots.insert(key, witness);
+        self.scoped_roots.insert(key, witness);
         Ok(witness)
+    }
+
+    fn preceding_sibling(&mut self, node: Node<'tree>) -> Result<Option<Node<'tree>>> {
+        if let Some(&previous) = self.previous_siblings.get(&node.id()) {
+            return Ok(previous);
+        }
+        let Some(parent) = node.parent() else {
+            return Ok(None);
+        };
+        // Record source order once per parent to avoid restarting a sibling
+        // search each time another child in the same sequence is checked.
+        let mut previous = None;
+        for child in parent.children(&mut parent.walk()) {
+            self.charge(1)?;
+            self.previous_siblings.insert(child.id(), previous);
+            if child.is_named() {
+                previous = Some(child);
+            }
+        }
+        Ok(self.previous_siblings.get(&node.id()).copied().flatten())
     }
 
     fn stage(
@@ -939,17 +986,40 @@ impl<'tree> Evaluator<'tree> {
                         {
                             self.charge(1)?;
                             if let Some(boundary) = stop_at
-                                && self.ancestor_matches(boundary, parent, text)?
+                                && self.scoped_root_matches(boundary, parent, text)?
                             {
                                 break;
                             }
-                            if self.ancestor_matches(&condition.query, parent, text)? {
+                            if self.scoped_root_matches(&condition.query, parent, text)? {
                                 count += 1;
                                 if count >= *min_matches {
                                     break;
                                 }
                             }
                             ancestor = parent;
+                        }
+                        count >= *min_matches
+                    }
+                    ConditionScope::PrecedingSiblings {
+                        min_matches,
+                        stop_at,
+                    } => {
+                        let mut count = 0;
+                        let mut current = node;
+                        while let Some(previous) = self.preceding_sibling(current)? {
+                            self.charge(1)?;
+                            if let Some(boundary) = stop_at
+                                && self.scoped_root_matches(boundary, previous, text)?
+                            {
+                                break;
+                            }
+                            if self.scoped_root_matches(&condition.query, previous, text)? {
+                                count += 1;
+                                if count >= *min_matches {
+                                    break;
+                                }
+                            }
+                            current = previous;
                         }
                         count >= *min_matches
                     }

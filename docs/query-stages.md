@@ -127,11 +127,18 @@ ancestor's root. `min_matches` counts matching ancestors, skipping intervening
 nodes that do not match. An optional `stop_at` query ends the walk before the
 first ancestor it matches, even if that ancestor also matches `query`.
 
+`relation = "preceding-siblings"` walks earlier named siblings from nearest to
+farthest. Each sibling counts at most once. Like `ancestors`, it accepts
+`min_matches` and an optional `stop_at` query. For example, a rule can search
+backward from `@doc` for `@impl` and stop at the first node outside the
+annotation group. Comments are named siblings and can participate in either
+query.
+
 For each child, `unwrap_singleton` uses the same repeated singleton-wrapper
 normalization as stages. `ignore_children` controls which named children are
 ignored during unwrapping and defaults to `["comment"]`. The query still
-matches only the resulting root, not arbitrary descendants. These options and
-non-default `min_matches` are only allowed for `children`.
+matches only the resulting root, not arbitrary descendants. The unwrapping
+options are only allowed for `children`.
 
 ## Decoded names and atoms
 
