@@ -232,31 +232,31 @@ signer = "sigstore-oidc:https://github.com/jdx/jactionlint/.github/workflows/rel
 repository_ids = { repository = "1404951382" }
 
 [[tools.pitchfork]]
-version = "2.33.1"
+version = "2.39.0"
 backend = "packslip:github.com/jdx/pitchfork"
-specifiers = ["2.33.1"]
+specifiers = ["2.39.0"]
 
 [tools.pitchfork."platforms.linux-arm64"]
-checksum = "sha256:bdae8c91b2339a6237e11068ae5e941ce1e19606a8573e17eadb25c0e225707d"
-url = "https://github.com/jdx/pitchfork/releases/download/v2.33.1/pitchfork-aarch64-unknown-linux-gnu.tar.gz"
+checksum = "sha256:29511bdfc0249a68e83de63cff6a21e043b952cde4a1aa001a08396c1064b6cf"
+url = "https://github.com/jdx/pitchfork/releases/download/v2.39.0/pitchfork-aarch64-unknown-linux-gnu.tar.gz"
 signer = "sigstore-oidc:https://github.com/jdx/pitchfork/.github/workflows/release.yml"
 repository_ids = { repository = "899500793" }
 
 [tools.pitchfork."platforms.linux-x64"]
-checksum = "sha256:8140bd9699b4b07fb5ba96a9d24b2e9091e2045c666420cd71329e804a3f3651"
-url = "https://github.com/jdx/pitchfork/releases/download/v2.33.1/pitchfork-x86_64-unknown-linux-gnu.tar.gz"
+checksum = "sha256:dcb8ad5e896fb1ec60f7d18d16c9f4ea45f11d0ff280485b8f8cf69cd26f293c"
+url = "https://github.com/jdx/pitchfork/releases/download/v2.39.0/pitchfork-x86_64-unknown-linux-gnu.tar.gz"
 signer = "sigstore-oidc:https://github.com/jdx/pitchfork/.github/workflows/release.yml"
 repository_ids = { repository = "899500793" }
 
 [tools.pitchfork."platforms.macos-arm64"]
-checksum = "sha256:a546f3a75e5df638c7a68327775c1d5dc58a7101f7e296188b30dbdfde5e5033"
-url = "https://github.com/jdx/pitchfork/releases/download/v2.33.1/pitchfork-aarch64-apple-darwin.tar.gz"
+checksum = "sha256:8143402bc4a8811533c2382113f520d6468db4b7e4f313d7a68b036a93fbae48"
+url = "https://github.com/jdx/pitchfork/releases/download/v2.39.0/pitchfork-aarch64-apple-darwin.tar.gz"
 signer = "sigstore-oidc:https://github.com/jdx/pitchfork/.github/workflows/release.yml"
 repository_ids = { repository = "899500793" }
 
 [tools.pitchfork."platforms.windows-x64"]
-checksum = "sha256:646ccd1b0d4f90dde3014b9eaec93f50bc1b340dd19ee9290b42e6a4d56f0186"
-url = "https://github.com/jdx/pitchfork/releases/download/v2.33.1/pitchfork-x86_64-pc-windows-msvc.zip"
+checksum = "sha256:a3fdb4dfcad7bdfaa9896a88bcdf1a165b8768089c105ccec58b41ab69e56193"
+url = "https://github.com/jdx/pitchfork/releases/download/v2.39.0/pitchfork-x86_64-pc-windows-msvc.zip"
 signer = "sigstore-oidc:https://github.com/jdx/pitchfork/.github/workflows/release.yml"
 repository_ids = { repository = "899500793" }
 
