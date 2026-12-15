@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.0](https://github.com/pdq/fino/compare/v0.4.0...v0.5.0) (2026-12-15)
+
+
+### Features
+
+* match preceding siblings [PLT-4541] ([#40](https://github.com/pdq/fino/issues/40)) ([c682eed](https://github.com/pdq/fino/commit/c682eed128208900d0618365a205b27b70b11c23))
+
 ## [0.4.0](https://github.com/pdq/fino/compare/v0.3.0...v0.4.0) (2026-12-15)
 
 
