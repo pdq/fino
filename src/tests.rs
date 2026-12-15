@@ -1230,6 +1230,33 @@ expect = "exists"
 }
 
 #[test]
+fn preceding_sibling_conditions_stop_at_a_boundary() {
+    let rule = r#"
+id = "missing-marker"
+message = "Add a marker in this group."
+query = '((identifier) @finding (#eq? @finding "target"))'
+
+[[conditions]]
+capture = "finding"
+relation = "preceding-siblings"
+query = '((identifier) @_name (#eq? @_name "marker"))'
+stop_at = '((identifier) @_name (#eq? @_name "boundary"))'
+expect = "absent"
+"#;
+    let (root, strict) = project("", &[rule]);
+    let (fast, problems) = Engine::load_fast(&root.join(".fino/config.toml")).unwrap();
+    assert!(problems.iter().all(|p| p.errors.is_empty()), "{problems:?}");
+    let source = "marker\n# comment\ntarget\nboundary\ntarget\nif ok do\n  target\nend\nmarker\n";
+    for engine in [&strict, &fast] {
+        let findings = lint(engine, "a.ex", source).unwrap();
+        assert_eq!(
+            findings.iter().map(|hit| hit.line).collect::<Vec<_>>(),
+            [5, 7]
+        );
+    }
+}
+
+#[test]
 fn sibling_positions_ignore_comments_but_not_real_arguments() {
     let rules = [
         "id = 'first'\nmessage = 'm'\nquery = '((arguments (identifier) @finding) (#preceding-count-eq? @finding 0))'\n",

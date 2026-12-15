@@ -593,7 +593,7 @@
           }
         },
         "min_matches": {
-          "description": "Minimum matching nodes for the children and ancestors relations.",
+          "description": "Minimum matching nodes for children, ancestors, and preceding siblings.",
           "type": "integer",
           "format": "uint",
           "default": 1,
@@ -604,7 +604,7 @@
           "type": "string"
         },
         "relation": {
-          "description": "Search the capture's subtree (default), its root, its children, or its ancestors.",
+          "description": "Search the capture's subtree (default), root, children, ancestors, or preceding siblings.",
           "allOf": [
             {
               "$ref": "#/definitions/QueryRelation"
@@ -613,7 +613,7 @@
           "default": "descendant-or-self"
         },
         "stop_at": {
-          "description": "Stop before an ancestor whose root matches this query. Ancestors only.",
+          "description": "Stop before a matching node. Supported for ancestors and preceding siblings.",
           "type": [
             "string",
             "null"
@@ -648,7 +648,8 @@
         "descendant-or-self",
         "root",
         "children",
-        "ancestors"
+        "ancestors",
+        "preceding-siblings"
       ]
     },
     "QueryStage": {
