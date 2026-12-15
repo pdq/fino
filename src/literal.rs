@@ -3,15 +3,19 @@ use std::borrow::Cow;
 use tree_sitter::Node;
 use unicode_normalization::UnicodeNormalization;
 
-pub(crate) const PREDICATES: [&str; 5] = [
+pub(crate) const PREDICATES: [&str; 9] = [
     "name-eq?",
     "name-any-of?",
     "atom-eq?",
     "atom-any-of?",
+    "alias-eq?",
+    "alias-any-of?",
+    "option-true?",
+    "alias-can-shorten?",
     "sql-create-table-missing-column?",
 ];
 
-fn unwrap_singleton(mut node: Node) -> Option<Node> {
+pub(crate) fn unwrap_singleton(mut node: Node) -> Option<Node> {
     while node.kind() == "block" {
         let mut cursor = node.walk();
         let mut children = node
@@ -150,6 +154,12 @@ fn matches(
     source: &[u8],
     expected: &[tree_sitter::QueryPredicateArg],
 ) -> bool {
+    if operator == "option-true?" {
+        let [tree_sitter::QueryPredicateArg::String(key)] = expected else {
+            return false;
+        };
+        return crate::literal_options::contains_true(node, key, source);
+    }
     if operator == "sql-create-table-missing-column?" {
         let [tree_sitter::QueryPredicateArg::String(column)] = expected else {
             return false;
@@ -237,10 +247,11 @@ fn heredoc_contents(text: &str) -> Option<Cow<'_, str>> {
 
 /// Shared predicate semantics. Scoped queries supply bounded accounting; the
 /// ordinary scanner supplies an infallible callback.
-pub(crate) fn predicate(
+pub(crate) fn predicate<'tree>(
     predicate: &tree_sitter::QueryPredicate,
-    found: &tree_sitter::QueryMatch,
+    found: &tree_sitter::QueryMatch<'_, 'tree>,
     source: &[u8],
+    aliases: &mut crate::aliases::AliasFacts<'tree>,
     mut account: impl FnMut(usize) -> crate::Result<()>,
 ) -> crate::Result<bool> {
     let Some(tree_sitter::QueryPredicateArg::Capture(index)) = predicate.args.first() else {
@@ -256,12 +267,23 @@ pub(crate) fn predicate(
     for capture in found.captures.iter().filter(|c| c.index == *index) {
         present = true;
         account(capture.node.byte_range().len())?;
-        if !matches(
-            &predicate.operator,
-            capture.node,
-            source,
-            &predicate.args[1..],
-        ) {
+        let matched = if predicate.operator.as_ref() == "alias-can-shorten?" {
+            crate::aliases::can_shorten(capture.node, source, aliases, &mut account)?
+        } else if predicate.operator.starts_with("alias-") {
+            crate::aliases::resolve(capture.node, source, aliases, &mut account)?.is_some_and(|resolved| {
+                predicate.args[1..].iter().any(|arg| {
+                    matches!(arg, tree_sitter::QueryPredicateArg::String(name) if name.as_ref() == resolved.as_ref())
+                })
+            })
+        } else {
+            matches(
+                &predicate.operator,
+                capture.node,
+                source,
+                &predicate.args[1..],
+            )
+        };
+        if !matched {
             return Ok(false);
         }
     }
