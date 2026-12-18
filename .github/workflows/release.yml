@@ -28,7 +28,7 @@ jobs:
     steps:
       - name: Generate release app token
         id: release_app_token
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0; immutable release.
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0; immutable release.
         with:
           client-id: ${{ vars.CONNECT_RELEASE_CLIENT_ID }}
           private-key: ${{ secrets.CONNECT_RELEASE_PRIVATE_KEY }}
